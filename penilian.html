@@ -1,0 +1,2205 @@
+<!DOCTYPE html>
+<html lang="id" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VGscore_silat.jepara — Sistem Pertandingan Pencak Silat Digital</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: { sans: ['Inter', 'system-ui', 'sans-serif'] }
+        }
+      }
+    };
+  </script>
+  <style>
+    * { box-sizing: border-box; }
+    body { font-family: 'Inter', system-ui, -apple-system, sans-serif; }
+    .hex-badge {
+      clip-path: polygon(25% 5%, 75% 5%, 100% 50%, 75% 95%, 25% 95%, 0% 50%);
+    }
+    .tabular-nums { font-variant-numeric: tabular-nums; }
+    @keyframes toastIn {
+      from { opacity: 0; transform: translateY(-10px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    .toast-anim { animation: toastIn 0.25s ease-out; }
+  </style>
+</head>
+<body class="bg-slate-100 text-slate-900 dark:bg-[#050a18] dark:text-slate-100 min-h-screen transition-colors duration-200">
+  <div id="toast-container" class="fixed top-16 right-4 z-50 flex flex-col gap-2 pointer-events-none"></div>
+  <div id="app"></div>
+
+  <script>
+    // =========================================================================
+    // KONSTANTA & HELPER
+    // =========================================================================
+    const CHANNEL_NAME = 'vg_silat_pro_sync_v3';
+    const STORAGE_KEY = 'vg_silat_pro_state_v3';
+    const OFFLINE_QUEUE_KEY = 'vg_silat_pro_queue_v3';
+    const ARENAS = ['A', 'B', 'C'];
+    const TGR_BASE_SCORE = 9.90;
+    const DEFAULT_FIREBASE_RTDB_URL = 'https://scoring-pencak-silat-485a2-default-rtdb.asia-southeast1.firebasedatabase.app';
+    const channel = ('BroadcastChannel' in window) ? new BroadcastChannel(CHANNEL_NAME) : null;
+
+    function getArenaRoomId(letter) {
+      const clean = String(letter || 'A').trim().toLowerCase();
+      return `gelanggang-${clean}`;
+    }
+
+    function normalizeTgrJudges(list) {
+      return Array.from({ length: 10 }, (_, i) => {
+        const cur = (Array.isArray(list) && list[i]) ? list[i] : {};
+        const wrongCount = Math.max(0, Number(cur.wrongCount || 0));
+        const stamina = Math.max(0, Number(cur.stamina || 0));
+        const kebenaran = cur.kebenaran != null
+          ? Math.min(TGR_BASE_SCORE, Math.max(0, Number(cur.kebenaran)))
+          : Math.max(0, +(TGR_BASE_SCORE - wrongCount * 0.01).toFixed(2));
+        return {
+          id: i + 1,
+          name: cur.name || `Juri ${i + 1}`,
+          wrongCount,
+          stamina,
+          kebenaran
+        };
+      });
+    }
+
+    function showToast(message, type = 'info') {
+      const container = document.getElementById('toast-container');
+      if (!container) return;
+      const colorMap = {
+        success: 'bg-emerald-600 text-white border-emerald-400',
+        error: 'bg-rose-600 text-white border-rose-400',
+        warning: 'bg-amber-500 text-slate-950 border-amber-300',
+        info: 'bg-blue-600 text-white border-blue-400'
+      };
+      const el = document.createElement('div');
+      el.className = `toast-anim px-4 py-2.5 rounded-xl border shadow-xl text-xs font-bold max-w-xs ${colorMap[type] || colorMap.info}`;
+      el.textContent = message;
+      container.appendChild(el);
+      setTimeout(() => {
+        el.style.opacity = '0';
+        el.style.transition = 'opacity 0.25s ease';
+        setTimeout(() => el.remove(), 260);
+      }, 3200);
+    }
+
+    function brandLogoSVG(sizeClass = 'w-9 h-9') {
+      return `
+        <svg viewBox="0 0 64 64" class="${sizeClass} shrink-0" fill="none" xmlns="http://www.w3.org/2000/svg" aria-label="Logo VGscore_silat.jepara">
+          <rect x="2" y="2" width="60" height="60" rx="14" fill="#070d1f" stroke="#d97706" stroke-width="2" />
+          <path d="M16 21L21 12L28 18L32 9L36 18L43 12L48 21H16Z" fill="#f8fafc" />
+          <circle cx="32" cy="18" r="2" fill="#070d1f" />
+          <path d="M17 24H47V41L32 55L17 41V24Z" fill="#0f172a" stroke="#f8fafc" stroke-width="2.2" stroke-linejoin="round" />
+          <path d="M22 29L27 45L32 29" stroke="#fbbf24" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" />
+          <path d="M43 31.5C41.5 29.5 36.5 29.5 36.5 33.5C36.5 37.5 43.2 37.5 43.2 42C43.2 45.2 38.2 45.5 36 43.5" stroke="#f8fafc" stroke-width="2.8" stroke-linecap="round" />
+        </svg>
+      `;
+    }
+
+    function nowTimeStr() {
+      const d = new Date();
+      return d.toLocaleTimeString('id-ID', { hour12: false });
+    }
+
+    function formatMMSS(sec) {
+      const s = Math.max(0, Math.floor(sec));
+      const m = Math.floor(s / 60);
+      const r = s % 60;
+      return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+    }
+
+    function addMinutesToTime(timeStr, minsToAdd) {
+      const [h, m] = (timeStr || '08:00').split(':').map(Number);
+      const total = (h * 60) + m + minsToAdd;
+      const nh = Math.floor(total / 60) % 24;
+      const nm = total % 60;
+      return `${String(nh).padStart(2, '0')}:${String(nm).padStart(2, '0')}`;
+    }
+
+    function penaltyIconSVG(type, active, colorClass) {
+      const stroke = active ? 'currentColor' : '#94a3b8';
+      const fill = active ? 'currentColor' : '#cbd5e1';
+      if (type === 'b1' || type === 'b2') {
+        return `<svg viewBox="0 0 64 40" class="w-10 h-7 ${colorClass}">
+          <path d="M8 18h26v12H8z" fill="${fill}" opacity="0.25"/>
+          <path d="M32 18h20c2 0 3 2 3 3s-1 3-3 3H34" fill="none" stroke="${stroke}" stroke-width="4" stroke-linecap="round"/>
+          ${type === 'b2' ? `<path d="M32 25h17c2 0 3 2 3 3s-1 3-3 3H32" fill="none" stroke="${stroke}" stroke-width="4" stroke-linecap="round"/>` : ''}
+        </svg>`;
+      }
+      if (type === 't1' || type === 't2') {
+        return `<svg viewBox="0 0 40 56" class="w-7 h-10 ${colorClass}">
+          <rect x="13" y="28" width="14" height="20" rx="5" fill="${fill}" opacity="0.35"/>
+          <path d="M17 30V10" stroke="${stroke}" stroke-width="4.5" stroke-linecap="round"/>
+          ${type === 't2' ? `<path d="M25 30L30 12" stroke="${stroke}" stroke-width="4.5" stroke-linecap="round"/>` : ''}
+        </svg>`;
+      }
+      const label = type === 'p1' ? 'I' : type === 'p2' ? 'II' : 'III';
+      return `<div class="relative flex flex-col items-center ${colorClass}">
+        <svg viewBox="0 0 48 52" class="w-9 h-10">
+          <circle cx="24" cy="12" r="5" fill="${fill}"/>
+          <path d="M18 20h12v24H18z" fill="${fill}" opacity="0.5"/>
+          <path d="M18 22L8 8" stroke="${stroke}" stroke-width="4" stroke-linecap="round"/>
+          <path d="M30 22l7 10" stroke="${stroke}" stroke-width="4" stroke-linecap="round"/>
+        </svg>
+        <span class="absolute bottom-2 text-[11px] font-black tracking-tighter">${label}</span>
+      </div>`;
+    }
+
+    // =========================================================================
+    // STATE AWAL (3 GELANGGANG: A, B, C)
+    // =========================================================================
+    function createArenaPayload(letter = 'A') {
+      return {
+        gelanggang: letter,
+        roomId: getArenaRoomId(letter),
+        match: {
+          gelanggang: letter,
+          partai: 1,
+          kelas: '-',
+          babak: '-',
+          round: 1,
+          status: 'IDLE',
+          useTimer: true,
+          timerSec: 120,
+          timerRunning: false,
+          activeBracketRef: null,
+          blue: { name: '-', contingent: '-', logo: '', score: 0, droping: 0, binaan: 0, teguran: 0, peringatan: 0 },
+          red: { name: '-', contingent: '-', logo: '', score: 0, droping: 0, binaan: 0, teguran: 0, peringatan: 0 }
+        },
+        verification: { active: false, type: '', status: 'IDLE', votes: { 1: null, 2: null, 3: null } },
+        matchDecision: { active: false, type: '', winner: '', reason: '' },
+        pendingVotes: [],
+        lastJudgeSignals: { blue: { 1: null, 2: null, 3: null }, red: { 1: null, 2: null, 3: null } },
+        autoScheduleStartTime: '08:00',
+        autoScheduleInterval: 10,
+        tandingLocked: false,
+        tgrLocked: false,
+        rosterText: '',
+        bracketRounds: { penyisihan: [], semifinal: [], final: [] },
+        tgrJudgeCount: 6,
+        tgrStatus: 'IDLE',
+        tgrTimerSec: 180,
+        tgrTimerRunning: false,
+        tgrPenalty: 0,
+        tgrJudges: normalizeTgrJudges([]),
+        tgrQueue: [],
+        champions: [],
+        auditLog: [
+          { time: nowTimeStr(), role: 'Sistem', side: `Gel ${letter}`, detail: `Gelanggang ${letter} siap digunakan.` }
+        ]
+      };
+    }
+
+    function getArena(s = state, letter = null) {
+      const key = (letter || s.activeArena || 'A').toUpperCase();
+      if (!s.arenas) s.arenas = {};
+      if (!s.arenas[key]) s.arenas[key] = createArenaPayload(key);
+      return s.arenas[key];
+    }
+
+    function syncTopLevelArenaMirrors(s = state) {
+      const a = getArena(s, s.activeArena || 'A');
+      s.activeArena = a.gelanggang;
+      s.match = a.match;
+      s.verification = a.verification;
+      s.matchDecision = a.matchDecision;
+      s.pendingVotes = a.pendingVotes;
+      s.lastJudgeSignals = a.lastJudgeSignals;
+      s.autoScheduleStartTime = a.autoScheduleStartTime;
+      s.autoScheduleInterval = a.autoScheduleInterval;
+      s.tandingLocked = a.tandingLocked;
+      s.tgrLocked = a.tgrLocked;
+      s.rosterText = a.rosterText;
+      s.bracketRounds = a.bracketRounds;
+      s.tgrJudgeCount = a.tgrJudgeCount;
+      s.tgrStatus = a.tgrStatus;
+      s.tgrTimerSec = a.tgrTimerSec;
+      s.tgrTimerRunning = a.tgrTimerRunning;
+      s.tgrPenalty = a.tgrPenalty;
+      s.tgrJudges = a.tgrJudges;
+      s.tgrQueue = a.tgrQueue;
+      s.champions = a.champions;
+      s.auditLog = a.auditLog;
+      if (s.network) {
+        s.network.roomId = a.roomId || getArenaRoomId(a.gelanggang);
+      }
+    }
+
+    function createInitialState() {
+      const arenas = {
+        A: createArenaPayload('A'),
+        B: createArenaPayload('B'),
+        C: createArenaPayload('C')
+      };
+      const first = arenas.A;
+
+      return {
+        theme: 'dark',
+        view: 'tv_tanding',
+        activeArena: 'A',
+        arenas,
+        isAuthenticated: false,
+        auth: {
+          username: 'admin',
+          password: '12345'
+        },
+        roleAccess: 'admin',
+        activeRoleLabel: 'Admin Utama',
+        allowedViews: null,
+        activeJudgeId: 1,
+        activeTgrJudgeId: 1,
+        syncVersion: 1,
+        lastSyncAt: nowTimeStr(),
+        network: {
+          mode: 'hybrid',
+          provider: 'firebase',
+          endpointUrl: DEFAULT_FIREBASE_RTDB_URL,
+          apiKey: '',
+          roomId: getArenaRoomId('A'),
+          autoSyncSec: 3,
+          status: navigator.onLine ? 'ONLINE' : 'OFFLINE',
+          lastCloudSync: '-',
+          pendingQueue: 0
+        },
+        event: {
+          name: 'KEJUARAAN PENCAK SILAT',
+          subtitle: 'VGscore_silat.jepara — DIGITAL SCORING SYSTEM',
+          logo: ''
+        },
+        match: first.match,
+        verification: first.verification,
+        matchDecision: first.matchDecision,
+        pendingVotes: first.pendingVotes,
+        lastJudgeSignals: first.lastJudgeSignals,
+        autoScheduleStartTime: first.autoScheduleStartTime,
+        autoScheduleInterval: first.autoScheduleInterval,
+        tandingLocked: first.tandingLocked,
+        tgrLocked: first.tgrLocked,
+        rosterText: first.rosterText,
+        bracketRounds: first.bracketRounds,
+        tgrJudgeCount: first.tgrJudgeCount,
+        tgrStatus: first.tgrStatus,
+        tgrTimerSec: first.tgrTimerSec,
+        tgrTimerRunning: first.tgrTimerRunning,
+        tgrPenalty: first.tgrPenalty,
+        tgrJudges: first.tgrJudges,
+        tgrQueue: first.tgrQueue,
+        champions: first.champions,
+        auditLog: first.auditLog
+      };
+    }
+
+    function loadState() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return createInitialState();
+        const parsed = JSON.parse(raw);
+        const def = createInitialState();
+        const activeArena = (parsed.activeArena || 'A').toUpperCase();
+        const arenas = {};
+        ARENAS.forEach(letter => {
+          const baseA = createArenaPayload(letter);
+          const curA = (parsed.arenas && parsed.arenas[letter]) || (letter === activeArena ? parsed : {});
+          arenas[letter] = {
+            ...baseA,
+            ...curA,
+            gelanggang: letter,
+            roomId: (curA.roomId && curA.roomId.trim()) ? curA.roomId.trim() : getArenaRoomId(letter),
+            match: {
+              ...baseA.match,
+              ...(curA.match || {}),
+              gelanggang: letter,
+              blue: { ...baseA.match.blue, ...((curA.match && curA.match.blue) || {}) },
+              red: { ...baseA.match.red, ...((curA.match && curA.match.red) || {}) }
+            },
+            tgrJudges: normalizeTgrJudges(curA.tgrJudges)
+          };
+        });
+        const merged = {
+          ...def,
+          ...parsed,
+          activeArena,
+          arenas,
+          auth: { ...def.auth, ...(parsed.auth || {}) },
+          network: {
+            ...def.network,
+            ...(parsed.network || {}),
+            endpointUrl: (parsed.network && parsed.network.endpointUrl && parsed.network.endpointUrl.trim())
+              ? parsed.network.endpointUrl.trim()
+              : DEFAULT_FIREBASE_RTDB_URL,
+            roomId: (parsed.network && parsed.network.roomId && parsed.network.roomId.trim())
+              ? parsed.network.roomId.trim()
+              : getArenaRoomId(activeArena)
+          },
+          event: { ...def.event, ...(parsed.event || {}) }
+        };
+        syncTopLevelArenaMirrors(merged);
+        return merged;
+      } catch (e) {
+        return createInitialState();
+      }
+    }
+
+    let state = loadState();
+    let tandingInterval = null;
+    let tgrInterval = null;
+    let cloudSyncTimer = null;
+
+    function loadOfflineQueue() {
+      try {
+        const raw = localStorage.getItem(OFFLINE_QUEUE_KEY);
+        const arr = raw ? JSON.parse(raw) : [];
+        return Array.isArray(arr) ? arr : [];
+      } catch (e) {
+        return [];
+      }
+    }
+
+    function saveOfflineQueue(queue) {
+      try {
+        localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(queue.slice(-200)));
+        if (state && state.network) state.network.pendingQueue = queue.length;
+      } catch (e) {}
+    }
+
+    function buildCloudTarget(net, isWrite = false) {
+      const provider = net.provider || 'firebase';
+      const room = encodeURIComponent(net.roomId || 'gelanggang-a');
+      const base = (net.endpointUrl || DEFAULT_FIREBASE_RTDB_URL).trim().replace(/\/+$/, '');
+
+      if (provider === 'supabase') {
+        const url = `${base}?room_id=eq.${room}&select=room_id,payload,updated_at`;
+        const headers = {
+          'Content-Type': 'application/json',
+          ...(net.apiKey ? { apikey: net.apiKey, Authorization: `Bearer ${net.apiKey}` } : {})
+        };
+        return { provider, url, upsertUrl: `${base}?on_conflict=room_id`, headers, method: isWrite ? 'POST' : 'GET' };
+      }
+
+      if (provider === 'firebase') {
+        const authQuery = net.apiKey ? `?auth=${encodeURIComponent(net.apiKey)}` : '';
+        const url = `${base}/vg_silat/${room}.json${authQuery}`;
+        return { provider, url, upsertUrl: url, headers: { 'Content-Type': 'application/json' }, method: isWrite ? 'PUT' : 'GET' };
+      }
+
+      const url = `${base}/${room}`;
+      const headers = {
+        'Content-Type': 'application/json',
+        ...(net.apiKey ? { Authorization: `Bearer ${net.apiKey}` } : {})
+      };
+      return { provider: 'generic', url, upsertUrl: url, headers, method: isWrite ? 'PUT' : 'GET' };
+    }
+
+    function enqueueCloudSync(payload) {
+      const net = state.network;
+      if (!net || !net.endpointUrl || net.mode === 'offline') return;
+      const queue = loadOfflineQueue();
+      queue.push({
+        id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        roomId: net.roomId || getArenaRoomId(state.activeArena),
+        syncVersion: state.syncVersion,
+        updatedAt: new Date().toISOString(),
+        payload
+      });
+      saveOfflineQueue(queue);
+      flushCloudQueue();
+    }
+
+    async function flushCloudQueue() {
+      const net = state.network;
+      if (!net || !net.endpointUrl || net.mode === 'offline' || !navigator.onLine) {
+        if (net) net.status = navigator.onLine ? 'READY' : 'OFFLINE';
+        return;
+      }
+      const queue = loadOfflineQueue();
+      if (!queue.length) {
+        net.status = 'ONLINE';
+        return;
+      }
+      const remaining = [];
+      let syncedAny = false;
+      for (const item of queue) {
+        try {
+          const target = buildCloudTarget({ ...net, roomId: item.roomId || net.roomId }, true);
+          let body = JSON.stringify(item);
+          const headers = { ...target.headers };
+          if (target.provider === 'supabase') {
+            headers['Prefer'] = 'resolution=merge-duplicates,return=representation';
+            body = JSON.stringify([{
+              room_id: item.roomId || net.roomId || 'gelanggang-a',
+              payload: item.payload,
+              updated_at: item.updatedAt
+            }]);
+          }
+          const res = await fetch(target.upsertUrl, { method: target.method, headers, body });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          syncedAny = true;
+        } catch (err) {
+          remaining.push(item);
+        }
+      }
+      saveOfflineQueue(remaining);
+      net.status = remaining.length ? 'DEGRADED' : 'ONLINE';
+      if (syncedAny) {
+        net.lastCloudSync = nowTimeStr();
+        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) {}
+      }
+    }
+
+    async function pullCloudState() {
+      const net = state.network;
+      if (!net || !net.endpointUrl || net.mode === 'offline' || !navigator.onLine) return;
+      try {
+        const target = buildCloudTarget(net, false);
+        const res = await fetch(target.url, { method: 'GET', headers: target.headers });
+        if (!res.ok) return;
+        const doc = await res.json();
+        let remoteState = null;
+        if (target.provider === 'supabase' && Array.isArray(doc) && doc[0]) {
+          remoteState = doc[0].payload || null;
+        } else if (doc && doc.payload) {
+          remoteState = doc.payload;
+        } else if (doc && doc.syncVersion) {
+          remoteState = doc;
+        }
+        if (remoteState && (remoteState.syncVersion || 0) > (state.syncVersion || 0)) {
+          applyIncomingState(remoteState, null);
+          state.network.lastCloudSync = nowTimeStr();
+          state.network.status = 'ONLINE';
+        }
+      } catch (e) {
+        state.network.status = navigator.onLine ? 'RETRY' : 'OFFLINE';
+      }
+    }
+
+    async function testFirebaseConnection() {
+      const endpointEl = document.getElementById('net-endpoint');
+      const roomEl = document.getElementById('net-room');
+      const apiKeyEl = document.getElementById('net-apikey');
+      const providerEl = document.getElementById('net-provider');
+      const modeEl = document.getElementById('net-mode');
+
+      const testNet = {
+        ...(state.network || {}),
+        mode: modeEl ? modeEl.value : (state.network?.mode || 'hybrid'),
+        provider: providerEl ? providerEl.value : (state.network?.provider || 'firebase'),
+        endpointUrl: (endpointEl ? endpointEl.value : (state.network?.endpointUrl || DEFAULT_FIREBASE_RTDB_URL)).trim() || DEFAULT_FIREBASE_RTDB_URL,
+        apiKey: (apiKeyEl ? apiKeyEl.value : (state.network?.apiKey || '')).trim(),
+        roomId: (roomEl ? roomEl.value : (state.network?.roomId || getArenaRoomId(state.activeArena))).trim() || getArenaRoomId(state.activeArena)
+      };
+
+      try {
+        const writeTarget = buildCloudTarget(testNet, true);
+        const pingPayload = {
+          ping: true,
+          testedAt: new Date().toISOString(),
+          roomId: testNet.roomId,
+          activeArena: state.activeArena,
+          syncVersion: state.syncVersion || 1
+        };
+        const putRes = await fetch(writeTarget.upsertUrl, {
+          method: writeTarget.method,
+          headers: writeTarget.headers,
+          body: JSON.stringify({
+            roomId: testNet.roomId,
+            syncVersion: state.syncVersion || 1,
+            updatedAt: new Date().toISOString(),
+            payload: {
+              ...(state.arenas?.[state.activeArena] || {}),
+              _connectionTest: pingPayload
+            }
+          })
+        });
+        if (!putRes.ok) {
+          throw new Error(`Tulis gagal (HTTP ${putRes.status})`);
+        }
+
+        const readTarget = buildCloudTarget(testNet, false);
+        const getRes = await fetch(readTarget.url, { method: 'GET', headers: readTarget.headers });
+        if (!getRes.ok) {
+          throw new Error(`Baca gagal (HTTP ${getRes.status})`);
+        }
+        const readData = await getRes.json();
+        state.network = {
+          ...state.network,
+          ...testNet,
+          status: 'ONLINE',
+          lastCloudSync: nowTimeStr()
+        };
+        logAudit('Sekretaris', '-', `Uji koneksi ${testNet.provider.toUpperCase()} (${testNet.roomId}) BERHASIL.`);
+        persistAndBroadcast(true);
+        render();
+        showToast(`Koneksi Firebase RTDB (${testNet.roomId}) sukses!`, 'success');
+        return { ok: true, readData };
+      } catch (err) {
+        state.network.status = navigator.onLine ? 'DEGRADED' : 'OFFLINE';
+        logAudit('Sekretaris', '-', `Uji koneksi gagal: ${err.message}`);
+        render();
+        showToast(`Uji koneksi gagal: ${err.message}`, 'error');
+        return { ok: false, error: err.message };
+      }
+    }
+
+    function saveNetworkSettings() {
+      const mode = document.getElementById('net-mode')?.value || 'hybrid';
+      const provider = document.getElementById('net-provider')?.value || 'firebase';
+      const endpointUrl = (document.getElementById('net-endpoint')?.value || DEFAULT_FIREBASE_RTDB_URL).trim() || DEFAULT_FIREBASE_RTDB_URL;
+      const apiKey = (document.getElementById('net-apikey')?.value || '').trim();
+      const roomId = (document.getElementById('net-room')?.value || getArenaRoomId(state.activeArena)).trim() || getArenaRoomId(state.activeArena);
+      const autoSyncSec = Math.max(2, parseInt(document.getElementById('net-interval')?.value || '3', 10));
+
+      updateState(s => {
+        s.network = {
+          ...(s.network || {}),
+          mode,
+          provider,
+          endpointUrl,
+          apiKey,
+          roomId,
+          autoSyncSec,
+          status: mode === 'offline' ? 'OFFLINE' : (navigator.onLine ? 'ONLINE' : 'OFFLINE')
+        };
+        logAudit('Sekretaris', '-', `Pengaturan Web DB/Server disimpan (${provider.toUpperCase()} • Mode: ${mode.toUpperCase()}, Room: ${roomId}).`);
+      }, false, { msg: 'Pengaturan koneksi Web Database disimpan!', type: 'success' });
+      flushCloudQueue();
+      startLoops();
+      showToast('Pengaturan koneksi Laptop/HP & Cloud disimpan.', 'success');
+    }
+
+    function applyTheme() {
+      const root = document.documentElement;
+      if (state.theme === 'dark') root.classList.add('dark');
+      else root.classList.remove('dark');
+    }
+
+    function logAudit(role, side, detail) {
+      state.auditLog.unshift({ time: nowTimeStr(), role, side, detail });
+      if (state.auditLog.length > 150) state.auditLog.pop();
+    }
+
+    function persistAndBroadcast(skipBroadcast = false, toastPayload = null) {
+      state.syncVersion = (state.syncVersion || 0) + 1;
+      state.lastSyncAt = nowTimeStr();
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      } catch (e) {}
+      if (!skipBroadcast && channel) {
+        channel.postMessage({ type: 'SYNC_STATE', state, toast: toastPayload });
+      }
+      if (!skipBroadcast) {
+        const curArena = getArena(state, state.activeArena);
+        enqueueCloudSync({
+          syncVersion: state.syncVersion,
+          lastSyncAt: state.lastSyncAt,
+          activeArena: state.activeArena,
+          event: state.event,
+          arena: curArena,
+          arenas: state.arenas
+        });
+      }
+    }
+
+    function updateState(mutator, skipRender = false, toastPayload = null) {
+      mutator(state);
+      syncTopLevelArenaMirrors(state);
+      applyTheme();
+      persistAndBroadcast(false, toastPayload);
+      if (!skipRender) render();
+    }
+
+    function switchArena(letter) {
+      const target = String(letter || 'A').toUpperCase();
+      if (!ARENAS.includes(target)) return;
+      updateState(s => {
+        s.activeArena = target;
+        syncTopLevelArenaMirrors(s);
+        if (s.network && (!s.network.roomId || /^gelanggang-[a-c]$/i.test(s.network.roomId))) {
+          s.network.roomId = getArenaRoomId(target);
+        }
+        logAudit('Sistem', `Gel ${target}`, `Berpindah ke Gelanggang ${target} (${s.network.roomId}).`);
+      }, false, { msg: `Aktif di Gelanggang ${target}`, type: 'info' });
+      showToast(`Gelanggang ${target} aktif`, 'info');
+    }
+
+    function applyIncomingState(incomingState, toastPayload) {
+      const currentView = state.view;
+      const myArena = state.activeArena || 'A';
+      const myJudge = state.activeJudgeId;
+      const myTgrJudge = state.activeTgrJudgeId;
+      const myAuth = state.isAuthenticated;
+      const myNetwork = state.network;
+      const myAuthCreds = state.auth;
+      const myRoleAccess = state.roleAccess;
+      const myRoleLabel = state.activeRoleLabel;
+      const myAllowed = state.allowedViews;
+
+      const nextArenas = {};
+      ARENAS.forEach(letter => {
+        const prevA = getArena(state, letter);
+        const incA = (incomingState.arenas && incomingState.arenas[letter]) ||
+          (incomingState.arena && incomingState.arena.gelanggang === letter ? incomingState.arena : null);
+        nextArenas[letter] = incA
+          ? { ...prevA, ...incA, gelanggang: letter, tgrJudges: normalizeTgrJudges(incA.tgrJudges) }
+          : prevA;
+      });
+
+      state = {
+        ...createInitialState(),
+        ...incomingState,
+        activeArena: myArena,
+        arenas: nextArenas
+      };
+      syncTopLevelArenaMirrors(state);
+      state.view = currentView;
+      state.activeJudgeId = myJudge;
+      state.activeTgrJudgeId = myTgrJudge;
+      state.isAuthenticated = myAuth;
+      state.roleAccess = myRoleAccess;
+      state.activeRoleLabel = myRoleLabel;
+      state.allowedViews = myAllowed;
+      state.auth = myAuthCreds || state.auth;
+      state.network = { ...(incomingState.network || {}), ...(myNetwork || {}) };
+      syncTopLevelArenaMirrors(state);
+      applyTheme();
+      render();
+      if (toastPayload && toastPayload.msg) {
+        showToast(toastPayload.msg, toastPayload.type || 'info');
+      }
+    }
+
+    if (channel) {
+      channel.onmessage = (ev) => {
+        if (ev.data && ev.data.type === 'SYNC_STATE') {
+          applyIncomingState(ev.data.state, ev.data.toast || null);
+        }
+      };
+    }
+
+    window.addEventListener('storage', (ev) => {
+      if (ev.key === STORAGE_KEY && ev.newValue) {
+        try {
+          const parsed = JSON.parse(ev.newValue);
+          if ((parsed.syncVersion || 0) > (state.syncVersion || 0)) {
+            applyIncomingState(parsed, null);
+          }
+        } catch (e) {}
+      }
+    });
+
+    window.addEventListener('online', () => {
+      state.network.status = 'ONLINE';
+      showToast('Koneksi internet kembali aktif. Menyinkronkan antrean...', 'success');
+      flushCloudQueue().then(() => render());
+    });
+
+    window.addEventListener('offline', () => {
+      state.network.status = 'OFFLINE';
+      showToast('Mode Offline aktif: scoring tetap berjalan via penyimpanan lokal.', 'warning');
+      render();
+    });
+
+    function startLoops() {
+      if (tandingInterval) clearInterval(tandingInterval);
+      tandingInterval = setInterval(() => {
+        let changed = false;
+        ARENAS.forEach(letter => {
+          const a = getArena(state, letter);
+          if (a.match.useTimer && a.match.timerRunning && a.match.timerSec > 0) {
+            a.match.timerSec -= 1;
+            if (a.match.timerSec === 0) {
+              a.match.timerRunning = false;
+              a.match.status = 'PAUSED';
+              a.auditLog.unshift({ time: nowTimeStr(), role: 'Timer', side: `Gel ${letter}`, detail: `Waktu Babak ${a.match.round} selesai.` });
+            }
+            changed = true;
+          }
+        });
+        if (changed) {
+          syncTopLevelArenaMirrors(state);
+          persistAndBroadcast();
+          render();
+        }
+      }, 1000);
+
+      if (tgrInterval) clearInterval(tgrInterval);
+      tgrInterval = setInterval(() => {
+        let changed = false;
+        ARENAS.forEach(letter => {
+          const a = getArena(state, letter);
+          if (a.tgrTimerRunning && a.tgrTimerSec > 0) {
+            a.tgrTimerSec -= 1;
+            if (a.tgrTimerSec === 0) {
+              a.tgrTimerRunning = false;
+              a.tgrStatus = 'PAUSED';
+              a.auditLog.unshift({ time: nowTimeStr(), role: 'Timer TGR', side: `Gel ${letter}`, detail: 'Waktu penampilan seni TGR selesai.' });
+            }
+            changed = true;
+          }
+        });
+        if (changed) {
+          syncTopLevelArenaMirrors(state);
+          persistAndBroadcast();
+          render();
+        }
+      }, 1000);
+
+      if (cloudSyncTimer) clearInterval(cloudSyncTimer);
+      cloudSyncTimer = setInterval(() => {
+        if (state.network && state.network.mode !== 'offline' && state.network.endpointUrl) {
+          flushCloudQueue();
+          pullCloudState();
+        }
+      }, Math.max(2000, (Number(state.network?.autoSyncSec) || 3) * 1000));
+    }
+
+    function calcJudgeTgrTotal(judge) {
+      const kebenaran = Math.min(TGR_BASE_SCORE, Math.max(0, Number(judge.kebenaran ?? TGR_BASE_SCORE)));
+      const stamina = Math.max(0, Number(judge.stamina ?? 0));
+      return Math.max(0, +(kebenaran + stamina).toFixed(2));
+    }
+
+    function calcTgrScore() {
+      const n = state.tgrJudgeCount || 6;
+      const list = state.tgrJudges.slice(0, n);
+      const scores = list.map(j => calcJudgeTgrTotal(j));
+      const avg = scores.reduce((a, b) => a + b, 0) / (scores.length || 1);
+      return Math.max(0, avg - (state.tgrPenalty || 0));
+    }
+
+    function getActiveTgr() {
+      return state.tgrQueue.find(t => t.status === 'Aktif') || state.tgrQueue[0] || null;
+    }
+
+    function isTandingJudgeOpen() {
+      if (state.match.status !== 'LIVE') return false;
+      if (state.matchDecision && state.matchDecision.active) return false;
+      if (state.match.useTimer && !state.match.timerRunning) return false;
+      return true;
+    }
+
+    function isTgrJudgeOpen() {
+      const active = getActiveTgr();
+      if (!active) return false;
+      if (active.status === 'Selesai') return false;
+      if (state.tgrStatus !== 'LIVE' || !state.tgrTimerRunning) return false;
+      return true;
+    }
+
+    // =========================================================================
+    // LOGIN & LOGOUT
+    // =========================================================================
+    const QUICK_ACCESS_ROLES = [
+      { key: 'secretary', label: 'Sekretaris & Bagan', view: 'secretary', views: ['secretary', 'monitor'], badge: '👑' },
+      { key: 'tv_tanding', label: 'Layar TV Tanding', view: 'tv_tanding', views: ['tv_tanding', 'tv_tgr'], badge: '📺' },
+      { key: 'tv_tgr', label: 'TV TGR', view: 'tv_tgr', views: ['tv_tgr', 'tv_tanding'], badge: '🎭' },
+      { key: 'judge_tanding', label: 'Juri Tanding', view: 'judge_tanding', views: ['judge_tanding'], badge: '🥋' },
+      { key: 'judge_tgr', label: 'Juri TGR', view: 'judge_tgr', views: ['judge_tgr'], badge: '🎨' },
+      { key: 'dewan_kp', label: 'Dewan / KP', view: 'dewan_kp', views: ['dewan_kp', 'tv_tanding', 'monitor'], badge: '⚖️' },
+      { key: 'timer_tanding', label: 'Timer Tanding', view: 'timer_tanding', views: ['timer_tanding', 'tv_tanding'], badge: '⏱️' },
+      { key: 'timer_tgr', label: 'Timer TGR', view: 'timer_tgr', views: ['timer_tgr', 'tv_tgr'], badge: '⏳' },
+      { key: 'monitor', label: 'Monitor', view: 'monitor', views: ['monitor', 'tv_tanding', 'tv_tgr'], badge: '📡' }
+    ];
+
+    function handleLoginSubmit(e) {
+      if (e) e.preventDefault();
+      const user = (document.getElementById('login-username')?.value || '').trim();
+      const pass = (document.getElementById('login-password')?.value || '').trim();
+      const validUser = state.auth?.username || 'admin';
+      const validPass = state.auth?.password || '12345';
+
+      if (user === validUser && pass === validPass) {
+        updateState(s => {
+          s.isAuthenticated = true;
+          s.roleAccess = 'admin';
+          s.activeRoleLabel = 'Admin Utama';
+          s.allowedViews = null;
+          s.view = 'secretary';
+          logAudit('Admin', '-', `Login penuh berhasil sebagai "${user}".`);
+        });
+        showToast(`Selamat datang di VGScore_silat.jepara, ${user}!`, 'success');
+      } else {
+        showToast('Username atau Password salah!', 'error');
+      }
+    }
+
+    function quickRoleLogin(roleKey) {
+      const role = QUICK_ACCESS_ROLES.find(r => r.key === roleKey);
+      if (!role) return;
+      updateState(s => {
+        s.isAuthenticated = true;
+        s.roleAccess = 'quick_role';
+        s.activeRoleLabel = role.label;
+        s.allowedViews = role.views;
+        s.view = role.view;
+        logAudit(role.label, '-', `Masuk via Akses Cepat peran "${role.label}".`);
+      });
+      showToast(`Terhubung ke ${role.label}`, 'success');
+    }
+
+    function handleLogout() {
+      updateState(s => {
+        s.isAuthenticated = false;
+        s.roleAccess = 'admin';
+        s.activeRoleLabel = 'Admin Utama';
+        s.allowedViews = null;
+        logAudit('Sistem', '-', 'Keluar (Logout) dari sistem.');
+      });
+      showToast('Anda telah keluar dari sistem.', 'info');
+    }
+
+    function saveAdminCredentials() {
+      const newUser = (document.getElementById('set-admin-user')?.value || '').trim();
+      const newPass = (document.getElementById('set-admin-pass')?.value || '').trim();
+      if (!newUser || !newPass) {
+        showToast('Username dan Password tidak boleh kosong!', 'warning');
+        return;
+      }
+      updateState(s => {
+        s.auth = { username: newUser, password: newPass };
+        logAudit('Admin', '-', `Kredensial login admin diperbarui (username: ${newUser}).`);
+      }, false, { msg: 'Akun admin berhasil diperbarui!', type: 'success' });
+      showToast('Username & Password admin berhasil diperbarui!', 'success');
+    }
+
+    function renderLogin() {
+      const evLogo = state.event.logo
+        ? `<img src="${state.event.logo}" class="w-20 h-20 object-contain rounded-2xl border border-amber-500/40 bg-white/90 dark:bg-slate-900 p-1.5 shadow-lg mx-auto" alt="Logo Kejuaraan" />`
+        : `<div class="flex justify-center">${brandLogoSVG('w-20 h-20 shadow-lg')}</div>`;
+
+      return `
+      <div class="min-h-screen flex items-center justify-center p-4 bg-gradient-to-br from-slate-100 via-blue-50 to-slate-200 dark:from-[#050a18] dark:via-[#0b132b] dark:to-[#050a18]">
+        <div class="w-full max-w-md rounded-3xl border border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#0f172a]/95 backdrop-blur p-7 shadow-2xl space-y-6">
+          <div class="text-center space-y-3">
+            ${evLogo}
+            <div>
+              <div class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-500/15 border border-amber-500/40 text-[11px] font-black uppercase tracking-widest text-amber-600 dark:text-amber-400">
+                Selamat Datang
+              </div>
+              <h1 class="text-2xl font-black tracking-tight mt-2">VGScore_silat.jepara</h1>
+              <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">${state.event.name} — Sistem Digital Scoring Pencak Silat</p>
+            </div>
+          </div>
+
+          <form onsubmit="handleLoginSubmit(event)" class="space-y-4">
+            <div>
+              <label class="block text-xs font-bold mb-1.5">Username Admin</label>
+              <input id="login-username" type="text" required autocomplete="username" placeholder="Masukkan username"
+                class="w-full px-4 py-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-blue-500" />
+            </div>
+            <div>
+              <label class="block text-xs font-bold mb-1.5">Password</label>
+              <input id="login-password" type="password" required autocomplete="current-password" placeholder="Masukkan password"
+                class="w-full px-4 py-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-blue-500" />
+            </div>
+            <button type="submit"
+              class="w-full py-3.5 rounded-xl bg-blue-600 hover:bg-blue-500 active:scale-[0.99] transition text-white font-black text-sm shadow-lg shadow-blue-600/30">
+              Masuk ke Sistem
+            </button>
+          </form>
+
+          <div class="text-center pt-2 border-t border-slate-200 dark:border-slate-800 space-y-1">
+            <div class="text-[11px] text-slate-500 dark:text-slate-400">
+              Default: <span class="font-bold text-slate-700 dark:text-slate-200">admin</span> / <span class="font-bold text-slate-700 dark:text-slate-200">12345</span>
+            </div>
+            <div class="text-[10px] text-slate-400">Dapat diubah di Dashboard Utama (Sekretaris & Bagan)</div>
+          </div>
+
+          <div class="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+            <div class="flex items-center justify-between">
+              <span class="text-[11px] font-black uppercase tracking-wider text-slate-500 dark:text-slate-400">Akses Akun Cepat Peran</span>
+              <span class="text-[10px] text-emerald-500 font-bold">Auto-Sync</span>
+            </div>
+            <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              ${QUICK_ACCESS_ROLES.map(r => `
+                <button type="button" onclick="quickRoleLogin('${r.key}')"
+                  class="px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 hover:bg-blue-600 hover:text-white hover:border-blue-600 dark:bg-slate-900 dark:hover:bg-blue-600 transition text-left flex items-center gap-1.5 shadow-sm">
+                  <span class="text-sm shrink-0">${r.badge}</span>
+                  <span class="text-[11px] font-bold leading-tight truncate">${r.label}</span>
+                </button>
+              `).join('')}
+            </div>
+          </div>
+        </div>
+      </div>`;
+    }
+
+    // =========================================================================
+    // KONTROL PERTANDINGAN
+    // =========================================================================
+    function toggleUseTimer() {
+      updateState(s => {
+        s.match.useTimer = !s.match.useTimer;
+        if (!s.match.useTimer) s.match.timerRunning = false;
+        logAudit('Dewan/Timer', '-', `Mode Timer Tanding: ${s.match.useTimer ? 'PAKAI TIMER' : 'TANPA TIMER'}`);
+      }, false, { msg: `Mode Tanding: ${!state.match.useTimer ? 'PAKAI TIMER' : 'TANPA TIMER'}`, type: 'info' });
+    }
+
+    function toggleTandingMatch() {
+      if (state.matchDecision && state.matchDecision.active) {
+        showToast('Pertandingan sudah selesai. Reset keputusan atau aktifkan partai baru.', 'warning');
+        return;
+      }
+      updateState(s => {
+        if (s.match.useTimer) {
+          const nextRunning = !s.match.timerRunning;
+          s.match.timerRunning = nextRunning;
+          s.match.status = nextRunning ? 'LIVE' : 'PAUSED';
+          logAudit('Timer', '-', nextRunning ? 'Pertandingan Tanding DIMULAI (LIVE)' : 'Pertandingan Tanding DIJEDA (PAUSED)');
+        } else {
+          const nextLive = s.match.status !== 'LIVE';
+          s.match.timerRunning = false;
+          s.match.status = nextLive ? 'LIVE' : 'PAUSED';
+          logAudit('Dewan/Timer', '-', nextLive ? 'Pertandingan Tanding DIMULAI (Tanpa Timer)' : 'Pertandingan Tanding DIJEDA');
+        }
+      }, false, { msg: 'Status pertandingan Tanding diperbarui!', type: 'info' });
+    }
+
+    function finishTandingMatch() {
+      const m = state.match;
+      let winSide = 'blue';
+      if (m.red.score > m.blue.score) winSide = 'red';
+      else if (m.red.score === m.blue.score && m.red.droping > m.blue.droping) winSide = 'red';
+
+      const winLabel = winSide === 'blue' ? 'BIRU' : 'MERAH';
+      const winName = winSide === 'blue' ? m.blue.name : m.red.name;
+
+      updateState(s => {
+        s.match.timerRunning = false;
+        s.match.status = 'FINISHED';
+        s.matchDecision = {
+          active: true,
+          type: 'SELESAI PERTANDINGAN',
+          winner: winLabel,
+          reason: `Skor Akhir ${m.blue.score} - ${m.red.score}`
+        };
+
+        if (s.match.activeBracketRef) {
+          const { roundKey, matchId } = s.match.activeBracketRef;
+          const bm = (s.bracketRounds[roundKey] || []).find(x => x.id === matchId);
+          if (bm) {
+            const wName = winSide === 'blue' ? bm.blue : bm.red;
+            const wCont = winSide === 'blue' ? bm.blueCont : bm.redCont;
+            bm.winner = winSide;
+            if (roundKey === 'penyisihan') {
+              if (bm.id === 'P1' && s.bracketRounds.semifinal[0]) { s.bracketRounds.semifinal[0].blue = wName; s.bracketRounds.semifinal[0].blueCont = wCont; }
+              if (bm.id === 'P2' && s.bracketRounds.semifinal[0]) { s.bracketRounds.semifinal[0].red = wName; s.bracketRounds.semifinal[0].redCont = wCont; }
+              if (bm.id === 'P3' && s.bracketRounds.semifinal[1]) { s.bracketRounds.semifinal[1].blue = wName; s.bracketRounds.semifinal[1].blueCont = wCont; }
+              if (bm.id === 'P4' && s.bracketRounds.semifinal[1]) { s.bracketRounds.semifinal[1].red = wName; s.bracketRounds.semifinal[1].redCont = wCont; }
+            } else if (roundKey === 'semifinal') {
+              if (bm.id === 'SF1' && s.bracketRounds.final[0]) { s.bracketRounds.final[0].blue = wName; s.bracketRounds.final[0].blueCont = wCont; }
+              if (bm.id === 'SF2' && s.bracketRounds.final[0]) { s.bracketRounds.final[0].red = wName; s.bracketRounds.final[0].redCont = wCont; }
+            }
+          }
+        }
+        logAudit('Dewan/KP', winLabel, `SELESAI PERTANDINGAN — Pemenang ${winLabel} (${winName})`);
+      }, false, { msg: `Pertandingan Selesai! Pemenang: ${winLabel}`, type: 'success' });
+      showToast(`Pertandingan Selesai! Pemenang sudut ${winLabel} (${winName})`, 'success');
+    }
+
+    function toggleTgrTimer() {
+      const active = getActiveTgr();
+      if (!active) {
+        showToast('Belum ada atlet TGR yang diaktifkan.', 'warning');
+        return;
+      }
+      if (active.status === 'Selesai') {
+        showToast('Penampilan atlet TGR ini sudah selesai.', 'warning');
+        return;
+      }
+      updateState(s => {
+        const nextRun = !s.tgrTimerRunning;
+        s.tgrTimerRunning = nextRun;
+        s.tgrStatus = nextRun ? 'LIVE' : 'PAUSED';
+        logAudit('Timer TGR', 'TGR', nextRun ? `Penampilan ${active.name} DIMULAI` : 'Timer TGR DIJEDA');
+      }, false, { msg: 'Status timer TGR diperbarui!', type: 'info' });
+    }
+
+    function finishTgrPerformance() {
+      const active = getActiveTgr();
+      if (!active) return;
+      const finalScore = +calcTgrScore().toFixed(2);
+      updateState(s => {
+        s.tgrTimerRunning = false;
+        s.tgrStatus = 'FINISHED';
+        const item = s.tgrQueue.find(t => t.id === active.id);
+        if (item) {
+          item.status = 'Selesai';
+          item.finalScore = finalScore;
+        }
+        logAudit('Dewan/KP', 'TGR', `Penampilan TGR Selesai: ${active.name} — Nilai Akhir ${finalScore.toFixed(2)}`);
+      }, false, { msg: `TGR Selesai! Nilai Akhir: ${finalScore.toFixed(2)}`, type: 'success' });
+      showToast(`TGR Selesai! Nilai ${active.name}: ${finalScore.toFixed(2)}`, 'success');
+    }
+
+    function judgeTandingInput(judgeId, side, points) {
+      if (!isTandingJudgeOpen()) {
+        showToast('Input terkunci! Mulai pertandingan terlebih dahulu.', 'warning');
+        return;
+      }
+      const now = Date.now();
+      updateState(s => {
+        s.pendingVotes = s.pendingVotes.filter(v => now - v.ts <= 2500);
+        s.lastJudgeSignals[side][judgeId] = `+${points}`;
+        const matchOther = s.pendingVotes.find(
+          v => v.side === side && v.points === points && v.judgeId !== judgeId
+        );
+        if (matchOther) {
+          s.match[side].score += points;
+          s.pendingVotes = s.pendingVotes.filter(v => !(v.side === side && v.points === points));
+          logAudit(`Konsensus Juri (${matchOther.judgeId}&${judgeId})`, side.toUpperCase(), `SAH +${points} (${points === 1 ? 'Pukulan' : 'Tendangan'})`);
+        } else {
+          s.pendingVotes = s.pendingVotes.filter(v => !(v.judgeId === judgeId && v.side === side && v.points === points));
+          s.pendingVotes.push({ side, points, judgeId, ts: now });
+          logAudit(`Juri ${judgeId}`, side.toUpperCase(), `Menekan +${points} (Menunggu Juri ke-2)`);
+        }
+      });
+    }
+
+    // =========================================================================
+    // BAGAN, JADWAL OTOMATIS & DATA ATLET
+    // =========================================================================
+    function generateAutoSchedule() {
+      if (state.tandingLocked) {
+        logAudit('Sekretaris', '-', 'Data Tanding sedang terkunci. Buka kunci terlebih dahulu.');
+        render();
+        return;
+      }
+      const rawInput = document.getElementById('auto-roster-input')?.value || state.rosterText || '';
+      const lines = rawInput.split('\n').map(l => l.trim()).filter(Boolean);
+      const athletes = lines.map((line, i) => {
+        const parts = line.split('-').map(p => p.trim());
+        return { name: parts[0] || `Atlet ${i + 1}`, contingent: parts[1] || '-' };
+      });
+      while (athletes.length < 8) {
+        athletes.push({ name: `Peserta ${athletes.length + 1}`, contingent: '-' });
+      }
+      const startTime = document.getElementById('auto-start-time')?.value || state.autoScheduleStartTime || '08:00';
+      const intervalMin = Math.max(3, parseInt(document.getElementById('auto-interval')?.value || state.autoScheduleInterval || 10, 10));
+
+      updateState(s => {
+        s.rosterText = rawInput;
+        s.autoScheduleStartTime = startTime;
+        s.autoScheduleInterval = intervalMin;
+        let idxTime = 0;
+        const nextTime = () => {
+          const t = addMinutesToTime(startTime, idxTime * intervalMin);
+          idxTime += 1;
+          return t;
+        };
+        s.bracketRounds.penyisihan = [
+          { id: 'P1', partai: 1, time: nextTime(), blue: athletes[0].name, blueCont: athletes[0].contingent, red: athletes[1].name, redCont: athletes[1].contingent, winner: '' },
+          { id: 'P2', partai: 2, time: nextTime(), blue: athletes[2].name, blueCont: athletes[2].contingent, red: athletes[3].name, redCont: athletes[3].contingent, winner: '' },
+          { id: 'P3', partai: 3, time: nextTime(), blue: athletes[4].name, blueCont: athletes[4].contingent, red: athletes[5].name, redCont: athletes[5].contingent, winner: '' },
+          { id: 'P4', partai: 4, time: nextTime(), blue: athletes[6].name, blueCont: athletes[6].contingent, red: athletes[7].name, redCont: athletes[7].contingent, winner: '' }
+        ];
+        s.bracketRounds.semifinal = [
+          { id: 'SF1', partai: 5, time: nextTime(), blue: 'Pemenang P1', blueCont: '-', red: 'Pemenang P2', redCont: '-', winner: '' },
+          { id: 'SF2', partai: 6, time: nextTime(), blue: 'Pemenang P3', blueCont: '-', red: 'Pemenang P4', redCont: '-', winner: '' }
+        ];
+        s.bracketRounds.final = [
+          { id: 'F1', partai: 7, time: nextTime(), blue: 'Pemenang SF1', blueCont: '-', red: 'Pemenang SF2', redCont: '-', winner: '' }
+        ];
+        logAudit('Sekretaris', '-', `Jadwal otomatis dibuat mulai ${startTime} (interval ${intervalMin} menit).`);
+      }, false, { msg: 'Bagan & Jadwal Otomatis berhasil dibuat!', type: 'success' });
+    }
+
+    function clearAllTandingData() {
+      if (state.tandingLocked) return;
+      updateState(s => {
+        s.rosterText = '';
+        s.bracketRounds = { penyisihan: [], semifinal: [], final: [] };
+        s.match.partai = 1;
+        s.match.babak = '-';
+        s.match.round = 1;
+        s.match.status = 'IDLE';
+        s.match.timerSec = 120;
+        s.match.timerRunning = false;
+        s.match.activeBracketRef = null;
+        s.matchDecision = { active: false, type: '', winner: '', reason: '' };
+        s.match.blue = { ...s.match.blue, name: '-', contingent: '-', score: 0, droping: 0, binaan: 0, teguran: 0, peringatan: 0 };
+        s.match.red = { ...s.match.red, name: '-', contingent: '-', score: 0, droping: 0, binaan: 0, teguran: 0, peringatan: 0 };
+        s.champions = s.champions.filter(c => c.type !== 'Tanding');
+        logAudit('Sekretaris', '-', 'Semua data atlet & bagan kategori TANDING telah dihapus.');
+      });
+    }
+
+    function clearAllTgrData() {
+      if (state.tgrLocked) return;
+      updateState(s => {
+        s.tgrQueue = [];
+        s.tgrPenalty = 0;
+        s.tgrStatus = 'IDLE';
+        s.tgrTimerSec = 180;
+        s.tgrTimerRunning = false;
+        s.tgrJudges = normalizeTgrJudges([]);
+        s.champions = s.champions.filter(c => c.type !== 'TGR');
+        logAudit('Sekretaris', '-', 'Semua data atlet kategori TGR telah dihapus & nilai direset ke 9.90.');
+      });
+    }
+
+    function addTgrParticipant() {
+      if (state.tgrLocked) return;
+      const cat = document.getElementById('new-tgr-cat')?.value || 'Tunggal';
+      const name = (document.getElementById('new-tgr-name')?.value || '').trim();
+      const cont = (document.getElementById('new-tgr-cont')?.value || '').trim();
+      if (!name) return;
+      updateState(s => {
+        const isFirst = s.tgrQueue.length === 0;
+        s.tgrQueue.push({
+          id: Date.now(),
+          category: cat,
+          name,
+          contingent: cont || '-',
+          status: isFirst ? 'Aktif' : 'Menunggu',
+          finalScore: null,
+          logo: ''
+        });
+        logAudit('Sekretaris', 'TGR', `Menambahkan atlet TGR [${cat}]: ${name}`);
+      });
+    }
+
+    function activateBracketMatch(roundKey, matchId) {
+      const targetMatch = (state.bracketRounds[roundKey] || []).find(x => x.id === matchId);
+      updateState(s => {
+        const m = s.bracketRounds[roundKey].find(x => x.id === matchId);
+        if (!m) return;
+        s.match.partai = m.partai;
+        s.match.babak = roundKey.toUpperCase();
+        s.match.round = 1;
+        s.match.status = 'IDLE';
+        s.match.timerSec = 120;
+        s.match.timerRunning = false;
+        s.match.activeBracketRef = { roundKey, matchId };
+        s.matchDecision = { active: false, type: '', winner: '', reason: '' };
+        s.lastJudgeSignals = { blue: { 1: null, 2: null, 3: null }, red: { 1: null, 2: null, 3: null } };
+        s.match.blue = { ...s.match.blue, name: m.blue, contingent: m.blueCont, score: 0, droping: 0, binaan: 0, teguran: 0, peringatan: 0 };
+        s.match.red = { ...s.match.red, name: m.red, contingent: m.redCont, score: 0, droping: 0, binaan: 0, teguran: 0, peringatan: 0 };
+        logAudit('Sekretaris', '-', `Mengaktifkan Partai #${m.partai} (${m.blue} vs ${m.red}) — ${roundKey.toUpperCase()}`);
+      }, false, { msg: `Partai #${targetMatch?.partai || ''} diaktifkan ke semua layar!`, type: 'success' });
+      showToast('Partai diaktifkan & disinkronkan ke semua layar!', 'success');
+    }
+
+    function setBracketWinner(roundKey, matchId, side) {
+      if (state.tandingLocked) return;
+      updateState(s => {
+        const m = s.bracketRounds[roundKey].find(x => x.id === matchId);
+        if (!m) return;
+        const winName = side === 'blue' ? m.blue : m.red;
+        const winCont = side === 'blue' ? m.blueCont : m.redCont;
+        m.winner = side;
+        if (roundKey === 'penyisihan') {
+          if (m.id === 'P1') { s.bracketRounds.semifinal[0].blue = winName; s.bracketRounds.semifinal[0].blueCont = winCont; }
+          if (m.id === 'P2') { s.bracketRounds.semifinal[0].red = winName; s.bracketRounds.semifinal[0].redCont = winCont; }
+          if (m.id === 'P3') { s.bracketRounds.semifinal[1].blue = winName; s.bracketRounds.semifinal[1].blueCont = winCont; }
+          if (m.id === 'P4') { s.bracketRounds.semifinal[1].red = winName; s.bracketRounds.semifinal[1].redCont = winCont; }
+        } else if (roundKey === 'semifinal') {
+          if (m.id === 'SF1') { s.bracketRounds.final[0].blue = winName; s.bracketRounds.final[0].blueCont = winCont; }
+          if (m.id === 'SF2') { s.bracketRounds.final[0].red = winName; s.bracketRounds.final[0].redCont = winCont; }
+        }
+        logAudit('Dewan/Sekretaris', side.toUpperCase(), `Pemenang ${m.id}: ${winName} (${winCont}) maju ke babak berikutnya.`);
+      });
+    }
+
+    function handleImageUpload(input, target) {
+      const file = input.files && input.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = (e) => {
+        const dataUrl = e.target.result;
+        updateState(s => {
+          if (target === 'event') s.event.logo = dataUrl;
+          if (target === 'blue') s.match.blue.logo = dataUrl;
+          if (target === 'red') s.match.red.logo = dataUrl;
+          logAudit('Sistem', '-', `Unggah logo ${target.toUpperCase()} berhasil.`);
+        }, false, { msg: `Logo ${target.toUpperCase()} berhasil diperbarui!`, type: 'success' });
+        showToast(`Logo ${target.toUpperCase()} berhasil diunggah & disinkronkan!`, 'success');
+      };
+      reader.readAsDataURL(file);
+    }
+
+    // =========================================================================
+    // IMPOR & EKSPOR MS EXCEL (SheetJS)
+    // =========================================================================
+    function importAthletesFromExcel(input) {
+      const file = input.files && input.files[0];
+      if (!file || state.tandingLocked) return;
+      if (typeof XLSX === 'undefined') return;
+      const reader = new FileReader();
+      reader.onload = (e) => {
+        try {
+          const data = new Uint8Array(e.target.result);
+          const workbook = XLSX.read(data, { type: 'array' });
+          const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
+          const rows = XLSX.utils.sheet_to_json(firstSheet, { header: 1 });
+          const lines = [];
+          rows.forEach((row, idx) => {
+            if (!row || row.length === 0) return;
+            const c0 = String(row[0] ?? '').trim();
+            const c1 = String(row[1] ?? '').trim();
+            if (idx === 0 && c0.toLowerCase().includes('nama')) return;
+            if (!c0) return;
+            lines.push(c1 ? `${c0} - ${c1}` : c0);
+          });
+          if (lines.length > 0) {
+            updateState(s => {
+              s.rosterText = lines.join('\n');
+              logAudit('Sekretaris', '-', `Berhasil mengimpor ${lines.length} atlet dari file Excel: ${file.name}`);
+            });
+          }
+        } catch (err) {
+          logAudit('Sekretaris', '-', `Gagal membaca file Excel: ${err.message}`);
+          render();
+        }
+      };
+      reader.readAsArrayBuffer(file);
+      input.value = '';
+    }
+
+    function downloadAthleteTemplateExcel() {
+      if (typeof XLSX === 'undefined') return;
+      const wsData = [['Nama Atlet', 'Kontingen'], ['Atlet 1', 'Kontingen A'], ['Atlet 2', 'Kontingen B']];
+      const ws = XLSX.utils.aoa_to_sheet(wsData);
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'Data Atlet');
+      XLSX.writeFile(wb, 'Template_Data_Atlet_VGscore_silat_jepara.xlsx');
+    }
+
+    function exportBracketAndScheduleToExcel() {
+      if (typeof XLSX === 'undefined') return;
+      const rows = [['BABAK', 'ID', 'NO PARTAI', 'JAM', 'SUDUT BIRU', 'KONTINGEN BIRU', 'SUDUT MERAH', 'KONTINGEN MERAH', 'PEMENANG']];
+      ['penyisihan', 'semifinal', 'final'].forEach(roundKey => {
+        (state.bracketRounds[roundKey] || []).forEach(m => {
+          const winName = m.winner === 'blue' ? m.blue : (m.winner === 'red' ? m.red : '-');
+          rows.push([roundKey.toUpperCase(), m.id, m.partai, m.time, m.blue, m.blueCont, m.red, m.redCont, winName]);
+        });
+      });
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(rows), 'Bagan & Jadwal');
+      const champRows = [['KATEGORI', 'JENIS', 'JUARA 1', 'JUARA 2', 'JUARA 3']];
+      (state.champions || []).forEach(c => champRows.push([c.category, c.type, c.gold || '-', c.silver || '-', c.bronze || '-']));
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(champRows), 'Rekap Juara');
+      XLSX.writeFile(wb, 'Bagan_Jadwal_VGscore_silat_jepara.xlsx');
+    }
+
+    // =========================================================================
+    // NAVIGASI
+    // =========================================================================
+    function renderNavbar() {
+      const items = [
+        { id: 'secretary', label: 'Sekretaris & Bagan' },
+        { id: 'tv_tanding', label: 'Layar TV' },
+        { id: 'judge_tanding', label: 'Juri Tanding' },
+        { id: 'dewan_kp', label: 'Dewan / KP' },
+        { id: 'timer_tanding', label: 'Timer' },
+        { id: 'judge_tgr', label: 'Juri TGR' },
+        { id: 'timer_tgr', label: 'Timer TGR' },
+        { id: 'tv_tgr', label: 'TV TGR' },
+        { id: 'monitor', label: 'Monitor' }
+      ];
+      const visibleItems = Array.isArray(state.allowedViews)
+        ? items.filter(it => state.allowedViews.includes(it.id))
+        : items;
+
+      return `
+      <header class="sticky top-0 z-40 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#0b132b]/95 backdrop-blur px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2.5">
+          ${state.event.logo ? `<img src="${state.event.logo}" class="w-9 h-9 object-contain rounded-lg border border-amber-500/40 bg-white dark:bg-slate-900 p-0.5" alt="Logo" />` : brandLogoSVG('w-9 h-9 shadow')}
+          <div>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <div class="text-sm font-black tracking-tight leading-none">VGscore_silat.jepara</div>
+              <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-[9px] font-black text-emerald-600 dark:text-emerald-400">
+                <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span> SYNC v${state.syncVersion || 1}
+              </span>
+              <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full ${state.network?.status === 'ONLINE' ? 'bg-cyan-500/15 border-cyan-500/30 text-cyan-600 dark:text-cyan-300' : 'bg-amber-500/15 border-amber-500/30 text-amber-600 dark:text-amber-300'} text-[9px] font-black">
+                ${state.network?.mode === 'offline' ? 'OFFLINE LOKAL' : (state.network?.status || (navigator.onLine ? 'ONLINE' : 'OFFLINE'))}
+                ${state.network?.pendingQueue ? ` • Q:${state.network.pendingQueue}` : ''}
+              </span>
+              <span class="px-1.5 py-0.5 rounded-full bg-blue-500/15 border border-blue-500/30 text-[9px] font-black text-blue-600 dark:text-blue-300">
+                ${state.activeRoleLabel || 'Admin'}
+              </span>
+            </div>
+            <div class="text-[10px] text-slate-500 dark:text-slate-400 truncate max-w-[240px]">${state.event.name} • ${state.lastSyncAt || '-'}</div>
+          </div>
+        </div>
+        <nav class="flex flex-wrap gap-1">
+          ${visibleItems.map(it => `
+            <button onclick="updateState(s => s.view='${it.id}')"
+              class="px-2.5 py-1.5 rounded-lg text-xs font-semibold transition ${
+                state.view === it.id
+                  ? 'bg-blue-600 text-white shadow-sm'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+              }">${it.label}</button>
+          `).join('')}
+        </nav>
+        <div class="flex items-center gap-1.5">
+          <div class="flex items-center rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-900 p-0.5" title="Pilih Gelanggang">
+            ${ARENAS.map(letter => `
+              <button onclick="switchArena('${letter}')"
+                class="px-2 py-1 rounded-md text-[11px] font-black transition ${
+                  state.activeArena === letter
+                    ? 'bg-amber-500 text-slate-950 shadow-sm'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-800'
+                }">Gel ${letter}</button>
+            `).join('')}
+          </div>
+          <button onclick="updateState(s => s.theme = s.theme === 'dark' ? 'light' : 'dark')"
+            class="px-3 py-1.5 rounded-lg text-xs font-bold border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900">
+            ${state.theme === 'dark' ? '☀️ White' : '🌙 Dark'}
+          </button>
+          <button onclick="handleLogout()"
+            class="px-3 py-1.5 rounded-lg text-xs font-bold bg-rose-600 hover:bg-rose-500 text-white">
+            🚪 Keluar
+          </button>
+        </div>
+      </header>`;
+    }
+
+    // =========================================================================
+    // VIEW: SEKRETARIS, BAGAN TURNAMEN & JADWAL OTOMATIS
+    // =========================================================================
+    function renderSecretary() {
+      const tally = {};
+      state.champions.forEach(c => {
+        if (c.gold) tally[c.gold] = (tally[c.gold] || 0) + 3;
+        if (c.silver) tally[c.silver] = (tally[c.silver] || 0) + 2;
+        if (c.bronze) tally[c.bronze] = (tally[c.bronze] || 0) + 1;
+      });
+      const overall = Object.entries(tally).sort((a, b) => b[1] - a[1]).slice(0, 3);
+
+      const renderMatchCard = (roundKey, m) => `
+        <div class="rounded-xl border ${m.winner ? 'border-emerald-500/60 bg-emerald-500/5' : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900'} p-3 shadow-sm">
+          <div class="flex items-center justify-between text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-2">
+            <span>Partai #${m.partai} (${m.id})</span>
+            <span class="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200">🕒 ${m.time}</span>
+          </div>
+          <div class="space-y-1.5">
+            <div class="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg border border-blue-500/30 bg-blue-500/10">
+              <div class="min-w-0">
+                <div class="text-xs font-bold text-blue-700 dark:text-blue-300 truncate">${m.blue}</div>
+                <div class="text-[10px] text-slate-500 truncate">${m.blueCont}</div>
+              </div>
+              <button onclick="setBracketWinner('${roundKey}','${m.id}','blue')"
+                class="shrink-0 text-[10px] px-2 py-1 rounded font-bold ${m.winner==='blue'?'bg-emerald-600 text-white':'bg-blue-600 text-white'}">
+                ${m.winner==='blue'?'Menang ✓':'Pilih'}
+              </button>
+            </div>
+            <div class="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10">
+              <div class="min-w-0">
+                <div class="text-xs font-bold text-rose-700 dark:text-rose-300 truncate">${m.red}</div>
+                <div class="text-[10px] text-slate-500 truncate">${m.redCont}</div>
+              </div>
+              <button onclick="setBracketWinner('${roundKey}','${m.id}','red')"
+                class="shrink-0 text-[10px] px-2 py-1 rounded font-bold ${m.winner==='red'?'bg-emerald-600 text-white':'bg-rose-600 text-white'}">
+                ${m.winner==='red'?'Menang ✓':'Pilih'}
+              </button>
+            </div>
+          </div>
+          <button onclick="activateBracketMatch('${roundKey}','${m.id}')"
+            class="mt-2 w-full py-1.5 rounded-lg bg-slate-900 dark:bg-blue-600 text-white text-xs font-bold hover:opacity-90">
+            Aktifkan ke Semua Layar
+          </button>
+        </div>`;
+
+      return `
+      <main class="max-w-7xl mx-auto p-4 space-y-5">
+        <section class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f172a] p-4 shadow-sm space-y-4">
+          <h2 class="text-base font-black">1. Pengaturan Acara, Logo Kejuaraan & Akun Admin</h2>
+          <div class="grid md:grid-cols-3 gap-3">
+            <input id="ev-name" value="${state.event.name}" placeholder="Nama Acara Event Pertandingan"
+              class="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent text-sm font-semibold" />
+            <input id="ev-sub" value="${state.event.subtitle}" placeholder="Sub-judul / Lokasi Event"
+              class="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent text-sm" />
+            <button onclick="updateState(s => { s.event.name = document.getElementById('ev-name').value; s.event.subtitle = document.getElementById('ev-sub').value; logAudit('Sekretaris','-','Event diperbarui.'); }, false, {msg:'Info event diperbarui!',type:'success'})"
+              class="px-4 py-2 rounded-lg bg-blue-600 text-white text-sm font-bold">Simpan Event</button>
+          </div>
+          <div class="grid md:grid-cols-3 gap-3 pt-3 border-t border-slate-200 dark:border-slate-800">
+            <label class="text-xs font-semibold block">Logo Event / Tengah
+              <input type="file" accept="image/*" onchange="handleImageUpload(this,'event')" class="mt-1 block w-full text-xs" />
+            </label>
+            <label class="text-xs font-semibold block">Logo/Foto Sudut Biru
+              <input type="file" accept="image/*" onchange="handleImageUpload(this,'blue')" class="mt-1 block w-full text-xs" />
+            </label>
+            <label class="text-xs font-semibold block">Logo/Foto Sudut Merah
+              <input type="file" accept="image/*" onchange="handleImageUpload(this,'red')" class="mt-1 block w-full text-xs" />
+            </label>
+          </div>
+          <div class="pt-3 border-t border-slate-200 dark:border-slate-800">
+            <h3 class="text-xs font-black uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">Keamanan & Akun Admin Login</h3>
+            <div class="grid md:grid-cols-3 gap-3">
+              <input id="set-admin-user" type="text" value="${state.auth?.username || 'admin'}" placeholder="Username Admin Baru"
+                class="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent text-sm font-semibold" />
+              <input id="set-admin-pass" type="text" value="${state.auth?.password || '12345'}" placeholder="Password Admin Baru"
+                class="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent text-sm font-semibold" />
+              <button onclick="saveAdminCredentials()"
+                class="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-bold">
+                🔐 Simpan Username & Password
+              </button>
+            </div>
+          </div>
+          <div class="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <h3 class="text-xs font-black uppercase tracking-wider text-cyan-600 dark:text-cyan-400">Koneksi Web Database / Server (Laptop & HP • Online & Offline)</h3>
+              <span class="text-[11px] text-slate-500">Sync Cloud Terakhir: <b>${state.network?.lastCloudSync || '-'}</b></span>
+            </div>
+            <div class="grid md:grid-cols-6 gap-2.5">
+              <select id="net-mode" class="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent text-xs font-bold">
+                <option value="hybrid" ${state.network?.mode === 'hybrid' ? 'selected' : ''}>Hybrid (Lokal + Cloud)</option>
+                <option value="online" ${state.network?.mode === 'online' ? 'selected' : ''}>Online Cloud Only</option>
+                <option value="offline" ${state.network?.mode === 'offline' ? 'selected' : ''}>Offline Lokal (LAN/Tab)</option>
+              </select>
+              <select id="net-provider" class="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent text-xs font-bold">
+                <option value="firebase" ${state.network?.provider === 'firebase' ? 'selected' : ''}>Firebase RTDB</option>
+                <option value="supabase" ${state.network?.provider === 'supabase' ? 'selected' : ''}>Supabase REST</option>
+                <option value="generic" ${state.network?.provider === 'generic' ? 'selected' : ''}>Generic REST</option>
+              </select>
+              <input id="net-endpoint" type="url" value="${state.network?.endpointUrl || DEFAULT_FIREBASE_RTDB_URL}" placeholder="URL DB (Firebase RTDB / Supabase / REST)"
+                class="md:col-span-2 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent text-xs" />
+              <input id="net-room" type="text" value="${state.network?.roomId || getArenaRoomId(state.activeArena)}" placeholder="ID Gelanggang / Room"
+                class="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent text-xs font-semibold" />
+              <input id="net-interval" type="number" min="2" value="${state.network?.autoSyncSec || 3}" placeholder="Interval (dtk)"
+                class="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent text-xs" />
+            </div>
+            <div class="grid md:grid-cols-3 gap-2.5">
+              <input id="net-apikey" type="password" value="${state.network?.apiKey || ''}" placeholder="Bearer Token / API Key (opsional)"
+                class="md:col-span-2 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent text-xs" />
+              <div class="flex flex-wrap gap-2">
+                <button onclick="saveNetworkSettings()" class="flex-1 px-3 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-bold">💾 Simpan Koneksi</button>
+                <button onclick="testFirebaseConnection()" class="px-3 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold">🧪 Uji Koneksi</button>
+                <button onclick="flushCloudQueue().then(()=>pullCloudState()).then(()=>render())" class="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold">🔄 Sync</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f172a] p-4 shadow-sm space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h2 class="text-base font-black">2. Bagan Turnamen (Penyisihan → Semifinal → Final) & Jadwal Otomatis</h2>
+            <div class="flex flex-wrap gap-2">
+              <button onclick="updateState(s => { s.tandingLocked = !s.tandingLocked; logAudit('Sekretaris','-','Data Tanding ' + (s.tandingLocked ? 'DIKUNCI' : 'DIBUKA')); })"
+                class="px-3 py-1.5 rounded-lg text-xs font-bold ${state.tandingLocked ? 'bg-amber-500 text-slate-950' : 'bg-slate-200 dark:bg-slate-800'}">
+                ${state.tandingLocked ? '🔒 Data Terkunci (Buka)' : '🔓 Kunci Data Tanding'}
+              </button>
+              <button onclick="clearAllTandingData()" ${state.tandingLocked ? 'disabled' : ''}
+                class="px-3 py-1.5 rounded-lg text-xs font-bold bg-rose-600 text-white disabled:opacity-40 disabled:cursor-not-allowed">
+                🗑️ Hapus Semua Atlet Tanding
+              </button>
+              <button onclick="downloadAthleteTemplateExcel()" class="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-bold">📄 Template Excel</button>
+              <label class="${state.tandingLocked ? 'opacity-40 pointer-events-none' : 'cursor-pointer'} px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-bold">
+                📥 Impor Excel Atlet
+                <input type="file" accept=".xlsx,.xls,.csv" onchange="importAthletesFromExcel(this)" class="hidden" ${state.tandingLocked ? 'disabled' : ''} />
+              </label>
+              <button onclick="exportBracketAndScheduleToExcel()" class="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold">📤 Ekspor Bagan & Jadwal (.xlsx)</button>
+            </div>
+          </div>
+
+          <div class="grid md:grid-cols-4 gap-3 bg-slate-50 dark:bg-slate-900/60 p-3 rounded-xl border border-slate-200 dark:border-slate-800">
+            <textarea id="auto-roster-input" rows="4" ${state.tandingLocked ? 'disabled' : ''} oninput="state.rosterText=this.value" placeholder="Masukkan atlet per baris: Nama - Kontingen"
+              class="md:col-span-2 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs disabled:opacity-60">${state.rosterText || ''}</textarea>
+            <div class="space-y-2">
+              <label class="block text-[11px] font-bold">Jam Mulai
+                <input id="auto-start-time" type="time" value="${state.autoScheduleStartTime}" ${state.tandingLocked ? 'disabled' : ''}
+                  class="mt-1 w-full px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs disabled:opacity-60" />
+              </label>
+              <label class="block text-[11px] font-bold">Interval Partai (Menit)
+                <input id="auto-interval" type="number" min="3" value="${state.autoScheduleInterval}" ${state.tandingLocked ? 'disabled' : ''}
+                  class="mt-1 w-full px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs disabled:opacity-60" />
+              </label>
+            </div>
+            <div class="flex items-end">
+              <button onclick="generateAutoSchedule()" ${state.tandingLocked ? 'disabled' : ''}
+                class="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-black shadow">
+                ⚡ Buat Bagan & Jadwal Otomatis
+              </button>
+            </div>
+          </div>
+
+          <div class="grid lg:grid-cols-3 gap-4 items-start">
+            <div class="space-y-3">
+              <div class="text-xs font-black uppercase tracking-wider px-3 py-1.5 rounded-lg bg-blue-600 text-white text-center">Babak Penyisihan</div>
+              ${state.bracketRounds.penyisihan.length ? state.bracketRounds.penyisihan.map(m => renderMatchCard('penyisihan', m)).join('') : '<div class="text-xs text-center text-slate-400 py-6 border border-dashed border-slate-300 dark:border-slate-700 rounded-xl">Belum ada data atlet Tanding</div>'}
+            </div>
+            <div class="space-y-3">
+              <div class="text-xs font-black uppercase tracking-wider px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-center">Babak Semifinal</div>
+              <div class="space-y-6 lg:pt-12">
+                ${state.bracketRounds.semifinal.length ? state.bracketRounds.semifinal.map(m => renderMatchCard('semifinal', m)).join('') : '<div class="text-xs text-center text-slate-400 py-6 border border-dashed border-slate-300 dark:border-slate-700 rounded-xl">Kosong</div>'}
+              </div>
+            </div>
+            <div class="space-y-3">
+              <div class="text-xs font-black uppercase tracking-wider px-3 py-1.5 rounded-lg bg-amber-500 text-slate-950 text-center">Babak Final</div>
+              <div class="lg:pt-32">
+                ${state.bracketRounds.final.length ? state.bracketRounds.final.map(m => renderMatchCard('final', m)).join('') : '<div class="text-xs text-center text-slate-400 py-6 border border-dashed border-slate-300 dark:border-slate-700 rounded-xl">Kosong</div>'}
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="grid lg:grid-cols-2 gap-4">
+          <div class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f172a] p-4 shadow-sm space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <h3 class="text-sm font-black">3. Pengaturan Seni TGR (Nilai Dasar 9.90)</h3>
+              <div class="flex flex-wrap gap-1">
+                ${[4, 6, 10].map(n => `
+                  <button onclick="updateState(s => { s.tgrJudgeCount=${n}; logAudit('Sekretaris','-','Jumlah juri TGR diubah ke ${n}'); })"
+                    class="px-2.5 py-1 rounded text-xs font-bold ${state.tgrJudgeCount===n?'bg-blue-600 text-white':'bg-slate-200 dark:bg-slate-800'}">${n} Juri</button>
+                `).join('')}
+                <button onclick="updateState(s => { s.tgrLocked = !s.tgrLocked; logAudit('Sekretaris','TGR','Data TGR ' + (s.tgrLocked ? 'DIKUNCI' : 'DIBUKA')); })"
+                  class="px-2.5 py-1 rounded text-xs font-bold ${state.tgrLocked ? 'bg-amber-500 text-slate-950' : 'bg-slate-200 dark:bg-slate-800'}">
+                  ${state.tgrLocked ? '🔒 Terkunci' : '🔓 Kunci'}
+                </button>
+                <button onclick="clearAllTgrData()" ${state.tgrLocked ? 'disabled' : ''}
+                  class="px-2.5 py-1 rounded text-xs font-bold bg-rose-600 text-white disabled:opacity-40 disabled:cursor-not-allowed">
+                  🗑️ Hapus Semua TGR
+                </button>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-4 gap-2">
+              <select id="new-tgr-cat" ${state.tgrLocked ? 'disabled' : ''} class="px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent text-xs disabled:opacity-50">
+                <option value="Tunggal">Tunggal</option>
+                <option value="Ganda">Ganda</option>
+                <option value="Regu">Regu</option>
+              </select>
+              <input id="new-tgr-name" ${state.tgrLocked ? 'disabled' : ''} placeholder="Nama Atlet / Tim" class="px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent text-xs disabled:opacity-50" />
+              <input id="new-tgr-cont" ${state.tgrLocked ? 'disabled' : ''} placeholder="Kontingen" class="px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent text-xs disabled:opacity-50" />
+              <button onclick="addTgrParticipant()" ${state.tgrLocked ? 'disabled' : ''} class="px-2 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold disabled:opacity-40">+ Tambah</button>
+            </div>
+
+            <div class="space-y-2">
+              ${state.tgrQueue.length ? state.tgrQueue.map(t => `
+                <div class="flex items-center justify-between gap-2 p-2 rounded-lg border border-slate-200 dark:border-slate-800">
+                  <div class="text-xs">
+                    <span class="font-black">[${t.category}]</span> ${t.name} <span class="text-slate-500">(${t.contingent})</span>
+                    ${t.finalScore != null ? `<span class="ml-2 px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-600 font-black">Nilai: ${Number(t.finalScore).toFixed(2)}</span>` : ''}
+                  </div>
+                  <button onclick="updateState(s => { s.tgrQueue.forEach(x=>x.status = x.id===${t.id}?'Aktif':(x.status==='Aktif'?'Menunggu':x.status)); s.tgrStatus='IDLE'; s.tgrTimerSec=180; s.tgrTimerRunning=false; s.tgrPenalty=0; s.tgrJudges=normalizeTgrJudges([]); logAudit('Sekretaris','-','Mengaktifkan TGR: ${t.name}'); }, false, {msg:'Atlet TGR diaktifkan: ${t.name}', type:'success'})"
+                    class="px-2.5 py-1 rounded text-[11px] font-bold ${t.status==='Aktif'?'bg-emerald-600 text-white':'bg-slate-200 dark:bg-slate-800'}">
+                    ${t.status==='Aktif'?'Aktif ✓':(t.status==='Selesai'?'Ulangi':'Aktifkan')}
+                  </button>
+                </div>
+              `).join('') : '<div class="text-xs text-center text-slate-400 py-4 border border-dashed border-slate-300 dark:border-slate-700 rounded-xl">Belum ada data atlet TGR</div>'}
+            </div>
+          </div>
+
+          <div class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f172a] p-4 shadow-sm">
+            <h3 class="text-sm font-black mb-3">4. Rekapitulasi Juara Umum 1, 2, dan 3</h3>
+            <div class="grid grid-cols-3 gap-2 mb-3">
+              ${[0, 1, 2].map(i => `
+                <div class="p-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 text-center">
+                  <div class="text-[10px] font-bold uppercase text-amber-600 dark:text-amber-400">Juara Umum ${i + 1}</div>
+                  <div class="text-xs font-black mt-0.5 truncate">${overall[i] ? overall[i][0] : '-'}</div>
+                  <div class="text-[10px] text-slate-500">${overall[i] ? overall[i][1] + ' Poin' : '0 Poin'}</div>
+                </div>
+              `).join('')}
+            </div>
+            <div class="text-[11px] text-slate-500">Dihitung otomatis dari ${state.champions.length} kategori (Tanding + TGR Tunggal, Ganda, Regu).</div>
+          </div>
+        </section>
+      </main>`;
+    }
+
+    // =========================================================================
+    // VIEW: LAYAR TV TANDING
+    // =========================================================================
+    function renderTvTanding() {
+      const m = state.match;
+      const diff = Math.abs(m.blue.score - m.red.score);
+      const evLogo = state.event.logo
+        ? `<img src="${state.event.logo}" class="w-12 h-12 object-contain rounded-lg border border-amber-500/40 bg-white/90 p-0.5" alt="Logo Kejuaraan" />`
+        : `${brandLogoSVG('w-12 h-12')}`;
+      const blueLogo = m.blue.logo
+        ? `<img src="${m.blue.logo}" class="w-12 h-12 rounded-lg object-cover border border-blue-400" />`
+        : `<div class="w-12 h-12 rounded-lg bg-blue-600/20 border border-blue-500/40 flex items-center justify-center font-black text-blue-500 text-xs">BIRU</div>`;
+      const redLogo = m.red.logo
+        ? `<img src="${m.red.logo}" class="w-12 h-12 rounded-lg object-cover border border-rose-400" />`
+        : `<div class="w-12 h-12 rounded-lg bg-rose-600/20 border border-rose-500/40 flex items-center justify-center font-black text-rose-500 text-xs">MERAH</div>`;
+
+      const penaltyCol = (p, colorClass) => `
+        <div class="flex flex-col border border-slate-300 dark:border-slate-700 rounded-lg overflow-hidden bg-white dark:bg-slate-900">
+          <div class="text-center py-1 font-black text-xl border-b border-slate-300 dark:border-slate-700 ${colorClass}">${p.binaan}</div>
+          <div class="grid grid-cols-2 border-b border-slate-300 dark:border-slate-700">
+            <div class="p-1 flex justify-center border-r border-slate-300 dark:border-slate-700">${penaltyIconSVG('b1', p.binaan >= 1, colorClass)}</div>
+            <div class="p-1 flex justify-center">${penaltyIconSVG('b2', p.binaan >= 2, colorClass)}</div>
+          </div>
+          <div class="grid grid-cols-2 border-b border-slate-300 dark:border-slate-700">
+            <div class="p-1 flex justify-center border-r border-slate-300 dark:border-slate-700">${penaltyIconSVG('t1', p.teguran >= 1, colorClass)}</div>
+            <div class="p-1 flex justify-center">${penaltyIconSVG('t2', p.teguran >= 2, colorClass)}</div>
+          </div>
+          <div class="grid grid-cols-2 border-b border-slate-300 dark:border-slate-700">
+            <div class="p-1 flex justify-center border-r border-slate-300 dark:border-slate-700">${penaltyIconSVG('p1', p.peringatan >= 1, colorClass)}</div>
+            <div class="p-1 flex justify-center">${penaltyIconSVG('p2', p.peringatan >= 2, colorClass)}</div>
+          </div>
+          <div class="p-1 flex justify-center border-b border-slate-300 dark:border-slate-700">${penaltyIconSVG('p3', p.peringatan >= 3, colorClass)}</div>
+          <div class="text-center py-1.5 bg-slate-100 dark:bg-slate-800">
+            <div class="text-[9px] font-bold uppercase text-slate-500">DROPING</div>
+            <div class="text-2xl font-black leading-none">${p.droping}</div>
+          </div>
+        </div>`;
+
+      return `
+      <main class="max-w-[1400px] mx-auto p-3 space-y-2.5 bg-white dark:bg-[#050a18] min-h-[calc(100vh-52px)]">
+        <div class="grid grid-cols-[1fr_auto_1fr] items-center gap-3">
+          <div class="bg-blue-700 text-white px-4 py-2 rounded-r-xl shadow">
+            <div class="text-xl md:text-2xl font-black tracking-tight truncate">${m.blue.name}</div>
+            <div class="text-xs font-semibold text-blue-100 truncate">${m.blue.contingent}</div>
+          </div>
+          <div class="flex flex-col items-center px-2">${evLogo}</div>
+          <div class="bg-rose-700 text-white px-4 py-2 rounded-l-xl shadow text-right">
+            <div class="text-xl md:text-2xl font-black tracking-tight truncate">${m.red.name}</div>
+            <div class="text-xs font-semibold text-rose-100 truncate">${m.red.contingent}</div>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-[auto_1fr_auto_1fr_auto] items-center gap-3">
+          ${blueLogo}
+          <div class="border border-slate-300 dark:border-slate-700 rounded-xl px-4 py-2 bg-slate-50 dark:bg-slate-900">
+            <div class="text-sm font-black">${m.kelas}</div>
+            <div class="text-xs font-bold text-slate-500 dark:text-slate-400">${m.babak} • ${m.status}</div>
+          </div>
+          <div class="hex-badge bg-slate-900 dark:bg-amber-500 text-white dark:text-slate-950 px-6 py-2 text-center shadow">
+            <div class="text-[9px] font-bold">PARTAI</div>
+            <div class="text-2xl font-black leading-none">${m.partai}</div>
+          </div>
+          <div class="border border-slate-300 dark:border-slate-700 rounded-xl px-4 py-2 bg-slate-50 dark:bg-slate-900 text-center">
+            <div class="text-3xl font-black tabular-nums tracking-wider">${m.useTimer ? formatMMSS(m.timerSec) : '∞ : ∞'}</div>
+          </div>
+          ${redLogo}
+        </div>
+
+        <div class="grid grid-cols-[92px_1fr_82px_1fr_92px] gap-3 items-stretch min-h-[360px]">
+          ${penaltyCol(m.blue, 'text-blue-600')}
+          <div class="rounded-2xl bg-gradient-to-br from-blue-600 to-blue-800 text-white flex items-center justify-center shadow-lg border-2 border-blue-400/50">
+            <div class="text-[120px] md:text-[170px] font-black leading-none tabular-nums">${m.blue.score}</div>
+          </div>
+          <div class="flex flex-col items-center justify-between py-2 border border-slate-300 dark:border-slate-700 rounded-xl bg-slate-50 dark:bg-slate-900">
+            <div class="text-[10px] font-black text-slate-500">ROUND</div>
+            ${[1, 2, 3].map(r => `
+              <div class="w-11 h-11 rounded-xl flex items-center justify-center text-xl font-black border-2 ${
+                m.round === r ? 'bg-amber-400 border-amber-500 text-slate-950 shadow' : 'border-slate-300 dark:border-slate-700 text-slate-400'
+              }">${r === 1 ? 'I' : r === 2 ? 'II' : 'III'}</div>
+            `).join('')}
+            <div class="w-12 h-12 rounded-full border-4 border-blue-600 flex items-center justify-center font-black text-lg">${diff}</div>
+          </div>
+          <div class="rounded-2xl bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-400 flex items-center justify-center shadow-lg border-2 border-rose-300 dark:border-rose-700">
+            <div class="text-[120px] md:text-[170px] font-black leading-none tabular-nums">${m.red.score}</div>
+          </div>
+          ${penaltyCol(m.red, 'text-rose-600')}
+        </div>
+
+        <div class="grid grid-cols-2 gap-4">
+          <div class="grid grid-cols-3 gap-2">
+            ${[1, 2, 3].map(j => `
+              <div class="border border-blue-300 dark:border-blue-800 rounded-lg py-1.5 text-center bg-blue-50 dark:bg-blue-950/40 text-xs font-black">
+                J${j}: <span class="text-blue-600">${state.lastJudgeSignals.blue[j] || '-'}</span>
+              </div>
+            `).join('')}
+          </div>
+          <div class="grid grid-cols-3 gap-2">
+            ${[1, 2, 3].map(j => `
+              <div class="border border-rose-300 dark:border-rose-800 rounded-lg py-1.5 text-center bg-rose-50 dark:bg-rose-950/40 text-xs font-black">
+                J${j}: <span class="text-rose-600">${state.lastJudgeSignals.red[j] || '-'}</span>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+        ${state.verification.active ? `
+          <div class="rounded-xl bg-amber-400 text-slate-950 py-2 px-4 text-center font-black text-sm animate-pulse">
+            ⚠️ VERIFIKASI DEWAN: ${state.verification.type.toUpperCase()} — Status: ${state.verification.status}
+          </div>
+        ` : ''}
+        ${state.matchDecision && state.matchDecision.active ? `
+          <div class="rounded-xl py-3 px-4 text-center font-black text-base shadow-lg border-2 ${state.matchDecision.winner === 'BIRU' ? 'bg-blue-700 border-blue-400 text-white' : 'bg-rose-700 border-rose-400 text-white'}">
+            🏆 KEPUTUSAN DEWAN: ${state.matchDecision.type} — PEMENANG SUDUT ${state.matchDecision.winner} (${state.matchDecision.winner === 'BIRU' ? m.blue.name : m.red.name})
+          </div>
+        ` : ''}
+      </main>`;
+    }
+
+    // =========================================================================
+    // VIEW: JURI TANDING
+    // =========================================================================
+    function renderJudgeTanding() {
+      const jid = state.activeJudgeId;
+      const isOpen = isTandingJudgeOpen();
+      const evLogo = state.event.logo
+        ? `<img src="${state.event.logo}" class="w-16 h-16 object-contain rounded-xl border border-amber-500/40 bg-white/90 p-1 shadow" alt="Logo Kejuaraan" />`
+        : brandLogoSVG('w-16 h-16 shadow');
+
+      const punchSVG = (flip = false) => `
+        <svg viewBox="0 0 64 48" class="w-12 h-10 shrink-0 ${flip ? '-scale-x-100' : ''}" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M6 26h18"/>
+          <path d="M24 16h18a6 6 0 0 1 6 6v8a8 8 0 0 1-8 8H26a4 4 0 0 1-4-4V20a4 4 0 0 1 2-4Z" fill="currentColor" fill-opacity="0.22"/>
+          <path d="M32 16v9M39 16v9M26 25h21"/>
+          <path d="M52 14l6-4M54 24h7M52 34l6 4"/>
+        </svg>`;
+      const kickSVG = (flip = false) => `
+        <svg viewBox="0 0 64 48" class="w-12 h-10 shrink-0 ${flip ? '-scale-x-100' : ''}" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 40l10-16 14 2 14-14" stroke-width="5"/>
+          <path d="M46 10l7 2c3 1 4 4 2 7l-4 5-8-8 3-6Z" fill="currentColor" fill-opacity="0.3"/>
+          <path d="M18 14l6 2M54 6l5-2M57 17h5"/>
+        </svg>`;
+
+      return `
+      <main class="max-w-4xl mx-auto p-4 space-y-4">
+        <div class="flex items-center justify-between flex-wrap gap-2">
+          <h2 class="text-lg font-black">Panel Juri Tanding (Konsensus 2 dari 3 Juri)</h2>
+          <div class="flex gap-1">
+            ${[1, 2, 3].map(id => `
+              <button onclick="updateState(s => s.activeJudgeId=${id})"
+                class="px-3 py-1.5 rounded-lg text-xs font-bold ${jid===id?'bg-blue-600 text-white':'bg-slate-200 dark:bg-slate-800'}">Juri ${id}</button>
+            `).join('')}
+          </div>
+        </div>
+
+        ${!isOpen ? `
+          <div class="p-4 rounded-2xl border-2 border-amber-500/50 bg-amber-500/10 flex flex-col sm:flex-row items-center justify-between gap-4">
+            <div class="flex items-center gap-3">
+              ${evLogo}
+              <div>
+                <div class="text-sm font-black text-amber-600 dark:text-amber-400">🔒 INPUT JURI TERKUNCI (${state.match.status})</div>
+                <div class="text-xs text-slate-600 dark:text-slate-300">Menunggu pertandingan dimulai oleh Dewan / Timer. Anda tetap dapat mengunggah logo kejuaraan di bawah ini.</div>
+              </div>
+            </div>
+            <label class="cursor-pointer shrink-0 px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold shadow">
+              📤 Unggah Logo Kejuaraan
+              <input type="file" accept="image/*" onchange="handleImageUpload(this,'event')" class="hidden" />
+            </label>
+          </div>
+        ` : `
+          <div class="px-4 py-2 rounded-xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 text-xs font-black text-center">
+            🟢 PERTANDINGAN AKTIF (LIVE) — Input Juri Terbuka
+          </div>
+        `}
+
+        <div class="grid grid-cols-2 gap-4">
+          <div class="space-y-3 p-4 rounded-2xl border-2 border-blue-600 bg-blue-500/10">
+            <div class="text-sm font-black text-blue-600 text-center">SUDUT BIRU (${state.match.blue.name})</div>
+            <button onclick="judgeTandingInput(${jid},'blue',1)" ${!isOpen ? 'disabled' : ''} class="w-full py-5 px-4 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-40 disabled:cursor-not-allowed active:scale-[0.98] transition text-white flex items-center justify-center gap-3 shadow-lg">
+              ${punchSVG(false)}
+              <div class="text-left leading-tight">
+                <div class="text-2xl font-black">+1</div>
+                <div class="text-xs font-bold tracking-wider opacity-90">PUKULAN</div>
+              </div>
+            </button>
+            <button onclick="judgeTandingInput(${jid},'blue',2)" ${!isOpen ? 'disabled' : ''} class="w-full py-5 px-4 rounded-xl bg-blue-800 hover:bg-blue-700 disabled:opacity-40 disabled:cursor-not-allowed active:scale-[0.98] transition text-white flex items-center justify-center gap-3 shadow-lg">
+              ${kickSVG(false)}
+              <div class="text-left leading-tight">
+                <div class="text-2xl font-black">+2</div>
+                <div class="text-xs font-bold tracking-wider opacity-90">TENDANGAN</div>
+              </div>
+            </button>
+          </div>
+          <div class="space-y-3 p-4 rounded-2xl border-2 border-rose-600 bg-rose-500/10">
+            <div class="text-sm font-black text-rose-600 text-center">SUDUT MERAH (${state.match.red.name})</div>
+            <button onclick="judgeTandingInput(${jid},'red',1)" ${!isOpen ? 'disabled' : ''} class="w-full py-5 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-40 disabled:cursor-not-allowed active:scale-[0.98] transition text-white flex items-center justify-center gap-3 shadow-lg">
+              <div class="text-right leading-tight">
+                <div class="text-2xl font-black">+1</div>
+                <div class="text-xs font-bold tracking-wider opacity-90">PUKULAN</div>
+              </div>
+              ${punchSVG(true)}
+            </button>
+            <button onclick="judgeTandingInput(${jid},'red',2)" ${!isOpen ? 'disabled' : ''} class="w-full py-5 px-4 rounded-xl bg-rose-800 hover:bg-rose-700 disabled:opacity-40 disabled:cursor-not-allowed active:scale-[0.98] transition text-white flex items-center justify-center gap-3 shadow-lg">
+              <div class="text-right leading-tight">
+                <div class="text-2xl font-black">+2</div>
+                <div class="text-xs font-bold tracking-wider opacity-90">TENDANGAN</div>
+              </div>
+              ${kickSVG(true)}
+            </button>
+          </div>
+        </div>
+      </main>`;
+    }
+
+    // =========================================================================
+    // VIEW: DEWAN / KP
+    // =========================================================================
+    function renderDewanKP() {
+      const tgrScore = calcTgrScore();
+      const activeTgr = getActiveTgr();
+      return `
+      <main class="max-w-6xl mx-auto p-4 space-y-4">
+        <div class="p-4 rounded-2xl border border-blue-500/40 bg-blue-500/10 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div class="text-sm font-black">Kontrol Utama Partai #${state.match.partai} (${state.match.status})</div>
+            <div class="text-xs text-slate-500 dark:text-slate-300">Mode: ${state.match.useTimer ? 'Pakai Timer' : 'Tanpa Timer'} • ${state.match.blue.name} vs ${state.match.red.name}</div>
+          </div>
+          <div class="flex flex-wrap gap-2">
+            <button onclick="toggleUseTimer()" class="px-3 py-2 rounded-xl text-xs font-bold border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900">
+              ${state.match.useTimer ? '⏱️ Mode: Pakai Timer' : '♾️ Mode: Tanpa Timer'}
+            </button>
+            <button onclick="toggleTandingMatch()" class="px-4 py-2 rounded-xl text-xs font-black text-white ${state.match.status === 'LIVE' ? 'bg-amber-600' : 'bg-emerald-600'}">
+              ${state.match.status === 'LIVE' ? '⏸ Pause Pertandingan' : '▶ Mulai Pertandingan'}
+            </button>
+            <button onclick="finishTandingMatch()" class="px-4 py-2 rounded-xl text-xs font-black bg-indigo-600 hover:bg-indigo-500 text-white">
+              🏁 Selesai Pertandingan
+            </button>
+          </div>
+        </div>
+
+        <div class="grid md:grid-cols-2 gap-4">
+          ${['blue', 'red'].map(side => `
+            <div class="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f172a] space-y-2">
+              <div class="flex justify-between font-black text-sm">
+                <span class="${side==='blue'?'text-blue-600':'text-rose-600'}">SUDUT ${side.toUpperCase()}</span>
+                <span class="text-2xl">${state.match[side].score}</span>
+              </div>
+              <div class="grid grid-cols-3 gap-2">
+                <button onclick="updateState(s=>{s.match.${side}.droping+=1; s.match.${side}.score+=3; logAudit('Dewan/KP','${side.toUpperCase()}','Jatuhan +3');})" class="py-2 rounded-lg bg-emerald-600 text-white text-xs font-bold">+3 Jatuhan</button>
+                <button onclick="updateState(s=>{s.match.${side}.binaan+=1; logAudit('Dewan/KP','${side.toUpperCase()}','Binaan');})" class="py-2 rounded-lg bg-slate-200 dark:bg-slate-800 text-xs font-bold">Binaan</button>
+                <button onclick="updateState(s=>{s.match.${side}.teguran+=1; s.match.${side}.score-=1; logAudit('Dewan/KP','${side.toUpperCase()}','Teguran -1');})" class="py-2 rounded-lg bg-amber-500 text-slate-950 text-xs font-bold">Teguran (-1)</button>
+                <button onclick="updateState(s=>{s.match.${side}.peringatan+=1; s.match.${side}.score-=5; logAudit('Dewan/KP','${side.toUpperCase()}','Peringatan -5');})" class="py-2 rounded-lg bg-orange-600 text-white text-xs font-bold">Peringatan (-5)</button>
+                <button onclick="updateState(s=>{s.match.${side}.score=Math.max(0,s.match.${side}.score-1); logAudit('Dewan/KP','${side.toUpperCase()}','Koreksi -1');})" class="py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-bold">Koreksi -1</button>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+
+        <div class="p-4 rounded-2xl border border-amber-500/40 bg-amber-500/10 space-y-2">
+          <div class="font-black text-sm">Verifikasi Jatuhan / Pelanggaran (Live ke TV)</div>
+          <div class="flex flex-wrap gap-2">
+            <button onclick="updateState(s=>{s.verification={active:true,type:'jatuhan',status:'WAITING',votes:{1:null,2:null,3:null}}; logAudit('Dewan/KP','-','Membuka verifikasi Jatuhan');})" class="px-3 py-1.5 rounded-lg bg-amber-500 text-slate-950 text-xs font-bold">Mulai Verifikasi Jatuhan</button>
+            <button onclick="updateState(s=>{s.verification={active:true,type:'pelanggaran',status:'WAITING',votes:{1:null,2:null,3:null}}; logAudit('Dewan/KP','-','Membuka verifikasi Pelanggaran');})" class="px-3 py-1.5 rounded-lg bg-orange-500 text-white text-xs font-bold">Mulai Verifikasi Pelanggaran</button>
+            <button onclick="updateState(s=>{s.verification.status='SAH BIRU'; logAudit('Dewan/KP','BLUE','Keputusan verifikasi: SAH BIRU');})" class="px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-bold">Sah Biru</button>
+            <button onclick="updateState(s=>{s.verification.status='SAH MERAH'; logAudit('Dewan/KP','RED','Keputusan verifikasi: SAH MERAH');})" class="px-3 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-bold">Sah Merah</button>
+            <button onclick="updateState(s=>{s.verification={active:false,type:'',status:'IDLE',votes:{1:null,2:null,3:null}};})" class="px-3 py-1.5 rounded-lg bg-slate-800 text-white text-xs font-bold">Tutup Verifikasi</button>
+          </div>
+        </div>
+
+        <div class="p-4 rounded-2xl border-2 border-rose-500/40 bg-rose-500/10 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div class="font-black text-sm text-rose-700 dark:text-rose-300">Otoritas Khusus Dewan — Akhiri Partai</div>
+              <div class="text-xs text-slate-600 dark:text-slate-400">Hentikan pertandingan secara resmi (Diskualifikasi, Undur Diri, atau Menang WMP) & tampilkan di Layar TV.</div>
+            </div>
+            ${state.matchDecision && state.matchDecision.active ? `
+              <span class="px-3 py-1 rounded-full text-xs font-black bg-emerald-600 text-white">
+                ${state.matchDecision.type}: PEMENANG ${state.matchDecision.winner}
+              </span>
+            ` : ''}
+          </div>
+          <div class="grid md:grid-cols-3 gap-3">
+            <div class="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2">
+              <div class="text-xs font-black text-center">DISKUALIFIKASI (DQ)</div>
+              <div class="grid grid-cols-2 gap-1.5">
+                <button onclick="updateState(s=>{s.match.timerRunning=false; s.match.status='FINISHED'; s.matchDecision={active:true,type:'DISKUALIFIKASI (DQ)',winner:'MERAH',reason:'Biru didiskualifikasi'}; logAudit('Dewan/KP','BLUE','DISKUALIFIKASI Biru — Pemenang Merah');})"
+                  class="py-2 rounded-lg bg-blue-700 hover:bg-blue-600 text-white text-[11px] font-bold">DQ Biru</button>
+                <button onclick="updateState(s=>{s.match.timerRunning=false; s.match.status='FINISHED'; s.matchDecision={active:true,type:'DISKUALIFIKASI (DQ)',winner:'BIRU',reason:'Merah didiskualifikasi'}; logAudit('Dewan/KP','RED','DISKUALIFIKASI Merah — Pemenang Biru');})"
+                  class="py-2 rounded-lg bg-rose-700 hover:bg-rose-600 text-white text-[11px] font-bold">DQ Merah</button>
+              </div>
+            </div>
+            <div class="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2">
+              <div class="text-xs font-black text-center">UNDUR DIRI (WO)</div>
+              <div class="grid grid-cols-2 gap-1.5">
+                <button onclick="updateState(s=>{s.match.timerRunning=false; s.match.status='FINISHED'; s.matchDecision={active:true,type:'UNDUR DIRI (WO)',winner:'MERAH',reason:'Biru mengundurkan diri'}; logAudit('Dewan/KP','BLUE','UNDUR DIRI Biru — Pemenang Merah');})"
+                  class="py-2 rounded-lg bg-blue-700 hover:bg-blue-600 text-white text-[11px] font-bold">Biru Mundur</button>
+                <button onclick="updateState(s=>{s.match.timerRunning=false; s.match.status='FINISHED'; s.matchDecision={active:true,type:'UNDUR DIRI (WO)',winner:'BIRU',reason:'Merah mengundurkan diri'}; logAudit('Dewan/KP','RED','UNDUR DIRI Merah — Pemenang Biru');})"
+                  class="py-2 rounded-lg bg-rose-700 hover:bg-rose-600 text-white text-[11px] font-bold">Merah Mundur</button>
+              </div>
+            </div>
+            <div class="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2">
+              <div class="text-xs font-black text-center">MENANG WMP</div>
+              <div class="grid grid-cols-2 gap-1.5">
+                <button onclick="updateState(s=>{s.match.timerRunning=false; s.match.status='FINISHED'; s.matchDecision={active:true,type:'MENANG WMP',winner:'BIRU',reason:'Wasit Menghentikan Pertandingan'}; logAudit('Dewan/KP','BLUE','MENANG WMP Sudut Biru');})"
+                  class="py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-bold">Biru WMP</button>
+                <button onclick="updateState(s=>{s.match.timerRunning=false; s.match.status='FINISHED'; s.matchDecision={active:true,type:'MENANG WMP',winner:'MERAH',reason:'Wasit Menghentikan Pertandingan'}; logAudit('Dewan/KP','RED','MENANG WMP Sudut Merah');})"
+                  class="py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold">Merah WMP</button>
+              </div>
+            </div>
+          </div>
+          <div class="flex justify-end">
+            <button onclick="updateState(s=>{s.matchDecision={active:false,type:'',winner:'',reason:''}; s.match.status='IDLE'; logAudit('Dewan/KP','-','Reset keputusan akhir partai');})"
+              class="px-3 py-1.5 rounded-lg bg-slate-800 text-white text-xs font-bold">Reset Keputusan</button>
+          </div>
+        </div>
+
+        <div class="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f172a] space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div class="font-black text-sm">Kontrol Dewan / KP — Seni TGR (${activeTgr ? activeTgr.category + ': ' + activeTgr.name : '-'})</div>
+              <div class="text-xs text-slate-500">Status: ${state.tgrStatus} • Penalti: -${(state.tgrPenalty || 0).toFixed(2)}</div>
+            </div>
+            <div class="text-2xl font-black text-blue-600 tabular-nums">${tgrScore.toFixed(2)}</div>
+          </div>
+          <div class="flex flex-wrap gap-2">
+            <button onclick="updateState(s=>{s.tgrPenalty+=0.50; logAudit('Dewan/KP','TGR','Penalti Lewat Waktu -0.50');})" class="px-3 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-bold">Lewat Waktu (-0.50)</button>
+            <button onclick="updateState(s=>{s.tgrPenalty+=0.50; logAudit('Dewan/KP','TGR','Penalti Keluar Gelanggang -0.50');})" class="px-3 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-bold">Keluar Gelanggang (-0.50)</button>
+            <button onclick="updateState(s=>{s.tgrPenalty+=0.10; logAudit('Dewan/KP','TGR','Penalti Ringan -0.10');})" class="px-3 py-1.5 rounded-lg bg-amber-500 text-slate-950 text-xs font-bold">Ringan (-0.10)</button>
+            <button onclick="updateState(s=>{s.tgrPenalty=0; logAudit('Dewan/KP','TGR','Reset Penalti TGR');})" class="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-bold">Reset Penalti</button>
+            <button onclick="finishTgrPerformance()" class="px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-bold">🏁 Selesai TGR</button>
+          </div>
+        </div>
+      </main>`;
+    }
+
+    // =========================================================================
+    // VIEW: TIMER TANDING
+    // =========================================================================
+    function renderTimerTanding() {
+      return `
+      <main class="max-w-xl mx-auto p-6 text-center space-y-5">
+        <h2 class="text-lg font-black">Timer Pertandingan Tanding — Babak ${state.match.round}</h2>
+        <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-slate-200 dark:bg-slate-800 text-xs font-bold">
+          Status: <span class="${state.match.status==='LIVE'?'text-emerald-500':'text-amber-500'}">${state.match.status}</span>
+        </div>
+        <div class="text-7xl font-black tabular-nums py-8 rounded-3xl bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 shadow">
+          ${state.match.useTimer ? formatMMSS(state.match.timerSec) : '∞ : ∞'}
+        </div>
+        <div class="flex flex-wrap justify-center gap-3">
+          <button onclick="toggleUseTimer()" class="px-4 py-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-black">
+            ${state.match.useTimer ? '⏱️ Pakai Timer' : '♾️ Tanpa Timer'}
+          </button>
+          <button onclick="toggleTandingMatch()" class="px-6 py-3 rounded-xl bg-blue-600 text-white font-black">
+            ${state.match.status === 'LIVE' ? 'Pause' : 'Mulai'}
+          </button>
+          <button onclick="updateState(s=>{s.match.timerRunning=false; s.match.timerSec=120; s.match.status='IDLE';})" class="px-5 py-3 rounded-xl bg-slate-200 dark:bg-slate-800 font-black">
+            Reset 02:00
+          </button>
+          <button onclick="finishTandingMatch()" class="px-5 py-3 rounded-xl bg-indigo-600 text-white font-black">
+            🏁 Selesai
+          </button>
+        </div>
+        <div class="flex justify-center gap-2">
+          ${[1, 2, 3].map(r => `
+            <button onclick="updateState(s=>{s.match.round=${r}; s.match.timerSec=120; s.match.timerRunning=false; s.match.status='IDLE';})"
+              class="px-4 py-2 rounded-lg text-xs font-bold ${state.match.round===r?'bg-amber-400 text-slate-950':'bg-slate-200 dark:bg-slate-800'}">Babak ${r}</button>
+          `).join('')}
+        </div>
+      </main>`;
+    }
+
+    // =========================================================================
+    // VIEW: JURI TGR
+    // =========================================================================
+    function renderJudgeTGR() {
+      const n = state.tgrJudgeCount || 6;
+      if (state.activeTgrJudgeId > n) state.activeTgrJudgeId = 1;
+      const j = state.tgrJudges[state.activeTgrJudgeId - 1];
+      const myTotal = calcJudgeTgrTotal(j);
+      const isOpen = isTgrJudgeOpen();
+      const evLogo = state.event.logo
+        ? `<img src="${state.event.logo}" class="w-16 h-16 object-contain rounded-xl border border-amber-500/40 bg-white/90 p-1 shadow" alt="Logo Kejuaraan" />`
+        : brandLogoSVG('w-16 h-16 shadow');
+
+      return `
+      <main class="max-w-3xl mx-auto p-4 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h2 class="text-base font-black">Panel Input Juri TGR Mandiri (${n} Juri • Awal 9.90)</h2>
+          <div class="flex flex-wrap gap-1">
+            ${Array.from({ length: n }, (_, i) => i + 1).map(id => `
+              <button onclick="updateState(s=>s.activeTgrJudgeId=${id})"
+                class="px-2.5 py-1 rounded text-xs font-bold ${state.activeTgrJudgeId===id?'bg-blue-600 text-white':'bg-slate-200 dark:bg-slate-800'}">J${id}</button>
+            `).join('')}
+          </div>
+        </div>
+
+        ${!isOpen ? `
+          <div class="p-4 rounded-2xl border-2 border-amber-500/50 bg-amber-500/10 flex flex-col sm:flex-row items-center justify-between gap-4">
+            <div class="flex items-center gap-3">
+              ${evLogo}
+              <div>
+                <div class="text-sm font-black text-amber-600 dark:text-amber-400">🔒 INPUT JURI TGR TERKUNCI (${state.tgrStatus})</div>
+                <div class="text-xs text-slate-600 dark:text-slate-300">Aktifkan atlet TGR & mulai Timer TGR untuk membuka input nilai.</div>
+              </div>
+            </div>
+            <label class="cursor-pointer shrink-0 px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold shadow">
+              📤 Unggah Logo Kejuaraan
+              <input type="file" accept="image/*" onchange="handleImageUpload(this,'event')" class="hidden" />
+            </label>
+          </div>
+        ` : ''}
+
+        <div class="p-5 rounded-2xl bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 shadow space-y-4">
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <div class="text-sm font-black">${j.name}</div>
+              <div class="text-xs text-slate-500">Kesalahan gerak: ${j.wrongCount}x | Kebenaran: ${j.kebenaran.toFixed(2)} / 9.90 | Kemantapan: +${j.stamina.toFixed(2)}</div>
+            </div>
+            <div class="text-4xl font-black text-blue-600 tabular-nums">${myTotal.toFixed(2)}</div>
+          </div>
+          <div class="grid grid-cols-2 sm:grid-cols-3 gap-3">
+            <button ${!isOpen ? 'disabled' : ''} onclick="updateState(s=>{const x=s.tgrJudges[${j.id-1}]; x.wrongCount+=1; x.kebenaran=Math.max(0,+(9.90 - x.wrongCount*0.01).toFixed(2)); logAudit('${j.name}','TGR','WRONG MOVE (-0.01)');})"
+              class="py-5 rounded-xl bg-rose-600 text-white font-black text-base disabled:opacity-40 disabled:cursor-not-allowed">WRONG MOVE (-0.01)</button>
+            <button ${!isOpen ? 'disabled' : ''} onclick="updateState(s=>{const x=s.tgrJudges[${j.id-1}]; if(x.wrongCount>0){x.wrongCount-=1; x.kebenaran=Math.min(9.90,+(9.90 - x.wrongCount*0.01).toFixed(2));}})"
+              class="py-5 rounded-xl bg-slate-200 dark:bg-slate-800 font-black text-base disabled:opacity-40 disabled:cursor-not-allowed">Batal Salah (+0.01)</button>
+            <button ${!isOpen ? 'disabled' : ''} onclick="updateState(s=>{const x=s.tgrJudges[${j.id-1}]; x.wrongCount=0; x.stamina=0; x.kebenaran=9.90; logAudit('${j.name}','TGR','Reset nilai ke 9.90');})"
+              class="col-span-2 sm:col-span-1 py-5 rounded-xl bg-amber-500 text-slate-950 font-black text-base disabled:opacity-40 disabled:cursor-not-allowed">Reset 9.90</button>
+          </div>
+          <div>
+            <div class="text-xs font-bold mb-2">Kemantapan / Stamina (0.00 – 0.10)</div>
+            <div class="grid grid-cols-5 sm:grid-cols-6 gap-2">
+              ${[0.00,0.01,0.02,0.03,0.04,0.05,0.06,0.07,0.08,0.09,0.10].map(v => `
+                <button ${!isOpen ? 'disabled' : ''} onclick="updateState(s=>{s.tgrJudges[${j.id-1}].stamina=${v};})"
+                  class="py-2 rounded-lg text-xs font-bold disabled:opacity-40 disabled:cursor-not-allowed ${j.stamina===v?'bg-emerald-600 text-white':'bg-slate-100 dark:bg-slate-800'}">+${v.toFixed(2)}</button>
+              `).join('')}
+            </div>
+          </div>
+        </div>
+      </main>`;
+    }
+
+    // =========================================================================
+    // VIEW: TIMER TGR
+    // =========================================================================
+    function renderTimerTGR() {
+      return `
+      <main class="max-w-xl mx-auto p-6 text-center space-y-5">
+        <h2 class="text-lg font-black">Timer Khusus Penampilan Seni TGR</h2>
+        <div class="text-7xl font-black tabular-nums py-8 rounded-3xl bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 shadow">${formatMMSS(state.tgrTimerSec)}</div>
+        <div class="flex flex-wrap justify-center gap-3">
+          <button onclick="toggleTgrTimer()" class="px-6 py-3 rounded-xl bg-emerald-600 text-white font-black">${state.tgrTimerRunning?'Pause':'Mulai'}</button>
+          <button onclick="updateState(s=>{s.tgrTimerRunning=false; s.tgrTimerSec=180; s.tgrStatus='IDLE';})" class="px-6 py-3 rounded-xl bg-slate-200 dark:bg-slate-800 font-black">Reset 03:00</button>
+          <button onclick="finishTgrPerformance()" class="px-6 py-3 rounded-xl bg-indigo-600 text-white font-black">🏁 Selesai TGR</button>
+        </div>
+      </main>`;
+    }
+
+    // =========================================================================
+    // VIEW: TV TGR
+    // =========================================================================
+    function renderTvTGR() {
+      const active = getActiveTgr();
+      const score = calcTgrScore();
+      const n = state.tgrJudgeCount || 6;
+      const evLogo = state.event.logo
+        ? `<img src="${state.event.logo}" class="w-12 h-12 object-contain rounded-xl border border-amber-500/40 bg-white/90 p-0.5 shadow" alt="Logo Kejuaraan" />`
+        : brandLogoSVG('w-12 h-12');
+
+      return `
+      <main class="max-w-6xl mx-auto p-6 space-y-5 text-center">
+        <div class="flex items-center justify-center gap-3">
+          ${evLogo}
+          <div class="text-left">
+            <div class="text-xs font-black uppercase tracking-widest text-amber-500">VGscore_silat.jepara</div>
+            <div class="text-xs font-bold uppercase tracking-wider text-blue-600">${state.event.name} — ${active ? active.category : 'TGR'}</div>
+          </div>
+        </div>
+        <h1 class="text-4xl font-black">${active ? active.name : '-'}</h1>
+        <div class="text-lg text-slate-500 font-semibold">${active ? active.contingent : '-'}</div>
+        <div class="grid md:grid-cols-2 gap-4 items-center">
+          <div class="p-8 rounded-3xl bg-white dark:bg-[#0f172a] border border-slate-200 dark:border-slate-800 shadow">
+            <div class="text-xs font-bold text-slate-500">WAKTU TAMPIL</div>
+            <div class="text-6xl font-black tabular-nums mt-1">${formatMMSS(state.tgrTimerSec)}</div>
+          </div>
+          <div class="p-8 rounded-3xl bg-blue-600 text-white shadow">
+            <div class="text-xs font-bold text-blue-100">NILAI AKHIR (${n} JURI • DASAR 9.90)</div>
+            <div class="text-6xl font-black tabular-nums mt-1">${score.toFixed(2)}</div>
+          </div>
+        </div>
+        <div class="grid grid-cols-2 md:grid-cols-5 gap-2">
+          ${state.tgrJudges.slice(0, n).map(j => `
+            <div class="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+              <div class="text-[11px] font-bold text-slate-500">${j.name}</div>
+              <div class="text-xl font-black tabular-nums">${calcJudgeTgrTotal(j).toFixed(2)}</div>
+            </div>
+          `).join('')}
+        </div>
+      </main>`;
+    }
+
+    // =========================================================================
+    // VIEW: MONITOR & AUDIT TRAIL
+    // =========================================================================
+    function renderMonitor() {
+      const devices = [
+        { name: 'Juri 1 (Tanding)', ping: '12 ms', bat: '92%' },
+        { name: 'Juri 2 (Tanding)', ping: '15 ms', bat: '88%' },
+        { name: 'Juri 3 (Tanding)', ping: '11 ms', bat: '95%' },
+        { name: 'Dewan / KP', ping: '9 ms', bat: 'AC' },
+        { name: 'Layar TV Utama', ping: '4 ms', bat: 'AC' }
+      ];
+      return `
+      <main class="max-w-6xl mx-auto p-4 space-y-4">
+        <div class="grid md:grid-cols-3 gap-3">
+          ${ARENAS.map(letter => {
+            const a = getArena(state, letter);
+            const activeTgr = (a.tgrQueue || []).find(t => t.status === 'Aktif');
+            return `
+              <div onclick="switchArena('${letter}')" class="cursor-pointer p-4 rounded-2xl border-2 transition ${
+                state.activeArena === letter
+                  ? 'border-amber-500 bg-amber-500/10'
+                  : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f172a]'
+              }">
+                <div class="flex items-center justify-between">
+                  <span class="text-sm font-black">GELANGGANG ${letter}</span>
+                  <span class="px-2 py-0.5 rounded-full text-[10px] font-black ${a.match.status === 'LIVE' ? 'bg-emerald-600 text-white' : 'bg-slate-200 dark:bg-slate-800'}">${a.match.status}</span>
+                </div>
+                <div class="text-xs font-bold mt-2 truncate">
+                  <span class="text-blue-500">${a.match.blue.name}</span> (${a.match.blue.score}) vs <span class="text-rose-500">${a.match.red.name}</span> (${a.match.red.score})
+                </div>
+                <div class="flex items-center justify-between text-[11px] text-slate-500 mt-2">
+                  <span>Partai #${a.match.partai} • ${a.match.useTimer ? formatMMSS(a.match.timerSec) : '∞:∞'}</span>
+                  <span>TGR: ${activeTgr ? activeTgr.name : '-'}</span>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+        <div class="grid md:grid-cols-5 gap-3">
+          ${devices.map(d => `
+            <div class="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f172a]">
+              <div class="flex items-center justify-between text-xs font-bold">
+                <span>${d.name}</span>
+                <span class="w-2.5 h-2.5 rounded-full bg-emerald-500"></span>
+              </div>
+              <div class="text-[11px] text-slate-500 mt-1">Ping: ${d.ping} • Bat: ${d.bat}</div>
+            </div>
+          `).join('')}
+        </div>
+        <div class="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f172a]">
+          <div class="flex items-center justify-between mb-3">
+            <h3 class="text-sm font-black">Audit Trail (Log Digital Real-Time)</h3>
+            <button onclick="updateState(s=>{s.auditLog=[]; logAudit('Monitor','-','Log dibersihkan.');})" class="px-3 py-1 rounded-lg bg-rose-600 text-white text-xs font-bold">Hapus Log</button>
+          </div>
+          <div class="overflow-auto max-h-[380px]">
+            <table class="w-full text-xs text-left">
+              <thead class="border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                <tr><th class="py-1.5 pr-2">Waktu</th><th class="py-1.5 pr-2">Peran</th><th class="py-1.5 pr-2">Sudut</th><th class="py-1.5">Aktivitas</th></tr>
+              </thead>
+              <tbody>
+                ${state.auditLog.map(l => `
+                  <tr class="border-b border-slate-100 dark:border-slate-800/60">
+                    <td class="py-1.5 pr-2 tabular-nums">${l.time}</td>
+                    <td class="py-1.5 pr-2 font-bold">${l.role}</td>
+                    <td class="py-1.5 pr-2">${l.side}</td>
+                    <td class="py-1.5">${l.detail}</td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </main>`;
+    }
+
+    // =========================================================================
+    // RENDER UTAMA
+    // =========================================================================
+    function render() {
+      applyTheme();
+      if (!state.isAuthenticated) {
+        document.getElementById('app').innerHTML = renderLogin();
+        return;
+      }
+      const body =
+        state.view === 'secretary' ? renderSecretary() :
+        state.view === 'tv_tanding' ? renderTvTanding() :
+        state.view === 'judge_tanding' ? renderJudgeTanding() :
+        state.view === 'dewan_kp' ? renderDewanKP() :
+        state.view === 'timer_tanding' ? renderTimerTanding() :
+        state.view === 'judge_tgr' ? renderJudgeTGR() :
+        state.view === 'timer_tgr' ? renderTimerTGR() :
+        state.view === 'tv_tgr' ? renderTvTGR() :
+        renderMonitor();
+      document.getElementById('app').innerHTML = renderNavbar() + body;
+    }
+
+    render();
+    startLoops();
+  </script>
+</body>
+</html>
